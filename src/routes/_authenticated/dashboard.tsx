@@ -93,11 +93,21 @@ export function Dashboard() {
     }
   }, [user?.id, wallets, preferredCurrency, ensureCountryWalletFn, refetchWallets]);
 
-  // Billetera principal en la moneda del país del teléfono del usuario o con saldo activo
+  // Billetera principal en la moneda del país del teléfono del usuario
   const primaryWallet = useMemo(() => {
     if (!wallets || wallets.length === 0) return null;
     const myWallets = user?.id ? wallets.filter((w) => w.user_id === user.id) : wallets;
     const countryWallet = myWallets.find((w) => w.currency === preferredCurrency);
+
+    // Si el usuario no es de Haití, su billetera principal SIEMPRE es la de su país (ej. MXN, DOP, USD, CLP)
+    if (countryInfo.code !== "HT") {
+      return (
+        countryWallet ||
+        myWallets.find((w) => w.currency === preferredCurrency) ||
+        null
+      );
+    }
+
     if (countryWallet && Number(countryWallet.balance) > 0) return countryWallet;
     const htgWallet = myWallets.find((w) => w.currency === "HTG");
     if (htgWallet && Number(htgWallet.balance) > 0) return htgWallet;
@@ -107,7 +117,7 @@ export function Dashboard() {
       myWallets.find((w) => !w.currency.includes("RECARGAS")) ||
       myWallets[0]
     );
-  }, [wallets, user?.id, preferredCurrency]);
+  }, [wallets, user?.id, preferredCurrency, countryInfo.code]);
 
   const activeCurrency = primaryWallet?.currency || preferredCurrency;
   const activeBalance = Number(primaryWallet?.balance || 0);

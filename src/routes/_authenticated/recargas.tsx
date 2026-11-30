@@ -17,6 +17,7 @@ import {
 import { supabase } from "@/integrations/supabase/client";
 import { useCountries, useTopupRate } from "@/hooks/useCorridors";
 import { useProfile } from "@/hooks/useProfile";
+import { getCountryInfoFromPhone } from "@/lib/phone";
 import { useServicesConfig } from "@/hooks/useServicesConfig";
 import { KycRequiredGate } from "@/components/KycRequiredGate";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -109,13 +110,25 @@ function Recargas() {
     }
   }, [isServicesLoading, topupsEnabled, isAdmin, router]);
 
-  const payOrigins = (countries ?? []).filter((c) => c.is_origin);
-  const topupWallet = useMemo(
-    () =>
-      (wallets ?? []).find((w) => w.currency === "HTG_RECARGAS") ??
-      (wallets ?? []).find((w) => w.currency === "HTG"),
-    [wallets],
+  const userPhone = profile?.phone;
+  const userCountryInfo = useMemo(
+    () => getCountryInfoFromPhone(userPhone, profile?.country),
+    [userPhone, profile?.country],
   );
+  const agentCurrency = userCountryInfo.currency;
+
+  const payOrigins = (countries ?? []).filter((c) => c.is_origin);
+  const topupWallet = useMemo(() => {
+    const countryRecargas = `${agentCurrency}_RECARGAS`;
+    return (
+      (wallets ?? []).find((w) => w.currency === countryRecargas) ??
+      (wallets ?? []).find((w) => w.currency === agentCurrency) ??
+      (userCountryInfo.code === "HT"
+        ? (wallets ?? []).find((w) => w.currency === "HTG_RECARGAS") ??
+          (wallets ?? []).find((w) => w.currency === "HTG")
+        : null)
+    );
+  }, [wallets, agentCurrency, userCountryInfo.code]);
   const topupBalance = Number(topupWallet?.balance) || 0;
 
   const payMethods = useMemo(() => {
@@ -134,13 +147,13 @@ function Recargas() {
       return [
         {
           value: "agent_wallet",
-          label: `📱 Billetera Recargas (${topupBalance.toLocaleString()} HTG)`,
-          hint: "Saldo operativo para recargas",
+          label: `📱 Billetera Recargas (${topupBalance.toLocaleString()} ${agentCurrency})`,
+          hint: `Saldo operativo para recargas (${userCountryInfo.flag} ${agentCurrency})`,
         },
       ];
     }
     return gatewayMethods;
-  }, [payOrigin, isAdmin, isAgent, topupBalance]);
+  }, [payOrigin, isAdmin, isAgent, topupBalance, agentCurrency, userCountryInfo.flag]);
 
   useEffect(() => {
     if (isAdmin) {
@@ -152,8 +165,14 @@ function Recargas() {
     }
   }, [payMethods, payMethod, isAdmin, isAgent]);
 
-  // Usar la primera billetera disponible como defecto
-  const wallet = useMemo(() => (wallets ?? [])[0], [wallets]);
+  // Usar la billetera del país del agente como defecto
+  const wallet = useMemo(
+    () =>
+      topupWallet ??
+      (wallets ?? []).find((w) => w.currency === agentCurrency) ??
+      (wallets ?? [])[0],
+    [topupWallet, wallets, agentCurrency],
+  );
   const walletId = wallet?.id ?? "";
 
   // Convierte el monto automáticamente cuando cambia el país o el método de
@@ -733,7 +752,7 @@ function Recargas() {
                       : payMethod === "agent_wallet"
                         ? receivedAmount != null && topupBalance < receivedAmount
                           ? "Saldo insuficiente en Billetera de Recargas"
-                          : `⚡ Enviar recarga con saldo (${receivedAmount?.toLocaleString() ?? amount} HTG)`
+                          : `⚡ Enviar recarga con saldo (${receivedAmount?.toLocaleString() ?? amount} ${agentCurrency})`
                         : payMethod === "oxxo"
                           ? t("topup.generate_oxxo")
                           : payMethod === "spei"

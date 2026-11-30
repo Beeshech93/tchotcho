@@ -94,6 +94,31 @@ export const dingSendTopup = createServerFn({ method: "POST" })
       }
 
       if (!w || Number(w.balance) < requiredAmount) {
+        // Consultar billetera virtual en integration_credentials
+        const vKey = `AGENT_VIRTUAL_WALLET_${context.userId}_${countryRecargas}`;
+        const vKeyGen = `AGENT_VIRTUAL_WALLET_${context.userId}_${userCountryCurrency}`;
+        const { data: vCred } = await supabaseAdmin
+          .from("integration_credentials")
+          .select("name, value")
+          .in("name", [vKey, vKeyGen]);
+
+        for (const vc of vCred ?? []) {
+          try {
+            const parsed = JSON.parse(vc.value);
+            if (Number(parsed.balance) >= requiredAmount) {
+              w = {
+                id: parsed.id || vc.name,
+                balance: Number(parsed.balance),
+                currency: parsed.currency,
+              };
+              break;
+            }
+          } catch {}
+        }
+      }
+
+      // Solo si el usuario es de Haití, intentar HTG como fallback
+      if ((!w || Number(w.balance) < requiredAmount) && userCountryCurrency === "HTG") {
         const { data: htgW } = await supabaseAdmin
           .from("wallets")
           .select("id, balance, currency")
@@ -117,19 +142,39 @@ export const dingSendTopup = createServerFn({ method: "POST" })
 
       // Descontar saldo
       const nextBal = Math.round((currentBal - requiredAmount) * 100) / 100;
-      await supabaseAdmin
-        .from("wallets")
-        .update({ balance: nextBal, updated_at: new Date().toISOString() })
-        .eq("id", targetWallet.id);
+      if (targetWallet.id.startsWith("virt-")) {
+        const vKey = `AGENT_VIRTUAL_WALLET_${context.userId}_${targetWallet.currency}`;
+        await supabaseAdmin.from("integration_credentials").upsert({
+          name: vKey,
+          value: JSON.stringify({
+            id: targetWallet.id,
+            user_id: context.userId,
+            currency: targetWallet.currency,
+            balance: nextBal,
+            status: "active",
+            updated_at: new Date().toISOString(),
+          }),
+          updated_at: new Date().toISOString(),
+        });
+      } else {
+        await supabaseAdmin
+          .from("wallets")
+          .update({ balance: nextBal, updated_at: new Date().toISOString() })
+          .eq("id", targetWallet.id);
+      }
 
-      await supabaseAdmin.from("wallet_transactions").insert({
-        wallet_id: targetWallet.id,
-        user_id: context.userId,
-        kind: "agent_topup_out",
-        amount: -requiredAmount,
-        currency: targetWallet.currency,
-        description: `Recarga móvil ${data.operator ?? ""} a ${data.phone}`,
-      });
+      try {
+        await (supabaseAdmin.from("wallet_transactions") as any).insert({
+          wallet_id: targetWallet.id.startsWith("virt-") ? null : targetWallet.id,
+          user_id: context.userId,
+          kind: "agent_topup_out",
+          amount: -requiredAmount,
+          currency: targetWallet.currency,
+          description: `Recarga móvil ${data.operator ?? ""} a ${data.phone}`,
+        });
+      } catch (txErr) {
+        console.warn("[dingSendTopup] Non-fatal transaction log error:", txErr);
+      }
     }
 
     // Registrar registro de topup
