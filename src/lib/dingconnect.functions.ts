@@ -178,11 +178,13 @@ export const dingSendTopup = createServerFn({ method: "POST" })
     }
 
     // Registrar registro de topup
+    const realWalletId =
+      targetWallet?.id && !targetWallet.id.startsWith("virt-") ? targetWallet.id : null;
     const { data: directTopup, error: insertError } = await supabaseAdmin
       .from("topups")
       .insert({
         user_id: context.userId,
-        wallet_id: targetWallet?.id ?? null,
+        wallet_id: realWalletId,
         sku_code: data.skuCode,
         operator: data.operator ?? "",
         country_code: data.countryCode ?? "",
@@ -190,7 +192,8 @@ export const dingSendTopup = createServerFn({ method: "POST" })
         amount: data.amount,
         currency: data.topupCurrency || "HTG",
         pay_amount: data.topupAmount ?? data.amount,
-        pay_currency: data.topupCurrency || "HTG",
+        pay_currency: targetWallet?.currency?.replace("_RECARGAS", "") || data.topupCurrency || "HTG",
+        payment_method: isAdminUser ? "admin_direct" : "agent_wallet",
         status: "pending",
         reference: topupRef,
       })
@@ -347,6 +350,8 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
           sku_code: data.skuCode,
           operator: data.operator ?? "",
           country_code: data.countryCode ?? "",
+          origin_country: data.originCountry ?? "",
+          payment_method: data.paymentMethod ?? "card",
           phone: data.phone,
           amount: data.topupAmount,
           currency: data.topupCurrency || "HTG",

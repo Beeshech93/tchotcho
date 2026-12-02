@@ -13,8 +13,10 @@ import {
   AlertTriangle,
   Banknote,
   ShieldCheck,
+  FileText,
 } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
+import { useRealtimeInvalidate } from "@/hooks/useRealtimeInvalidate";
 import { useCountries, useTopupRate } from "@/hooks/useCorridors";
 import { useProfile } from "@/hooks/useProfile";
 import { getCountryInfoFromPhone } from "@/lib/phone";
@@ -41,6 +43,11 @@ import {
 import type { OxxoVoucher, SpeiReference } from "@/lib/mercadopago.server";
 import { money, paymentMethods, paymentLabel, shortDate } from "@/lib/remesa";
 import { TOPUP_COUNTRIES, findTopupCountry, prettyOperator } from "@/lib/topup-operators";
+import {
+  openTopupReceipt,
+  TOPUP_STATUSES,
+  TOPUP_STATUS_TONE,
+} from "@/lib/topup-receipt";
 import { validatePhone, formatNational, expectedLengths, normalizeLocal } from "@/lib/phone";
 import { interpolate, useI18n } from "@/lib/i18n";
 
@@ -69,7 +76,10 @@ function Recargas() {
   const qc = useQueryClient();
   const router = useRouter();
   const refreshWallet = useRefreshWallet();
-  const { profile, isAdmin, isAgent } = useProfile();
+  const { user, profile, isAdmin, isAgent } = useProfile();
+  const [historySearch, setHistorySearch] = useState("");
+  const [historyStatus, setHistoryStatus] = useState<string>("all");
+  useRealtimeInvalidate("topups", ["topups", user?.id]);
   const { t } = useI18n();
   const STATUS_LABEL: Record<string, string> = {
     pending: t("topup.status_pending"),
@@ -225,16 +235,29 @@ function Recargas() {
   });
 
   const { data: topups } = useQuery({
-    queryKey: ["topups"],
+    queryKey: ["topups", user?.id],
+    enabled: Boolean(user?.id),
     queryFn: async () => {
       const { data } = await supabase
         .from("topups")
         .select("*")
+        .eq("user_id", user!.id)
         .order("created_at", { ascending: false })
-        .limit(30);
+        .limit(100);
       return data ?? [];
     },
   });
+
+  const filteredTopups = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    return (topups ?? []).filter((tp) => {
+      if (historyStatus !== "all" && tp.status !== historyStatus) return false;
+      if (!q) return true;
+      return [tp.reference, tp.phone, tp.operator, tp.sku_code, tp.country_code]
+        .filter(Boolean)
+        .some((v) => String(v).toLowerCase().includes(q));
+    });
+  }, [topups, historySearch, historyStatus]);
 
   const countryInfo = findTopupCountry(country);
   const dial = countryInfo?.dialCode ?? "+509";
@@ -857,37 +880,100 @@ function Recargas() {
       )}
 
       <Card className="overflow-hidden border-2 border-emerald-400/80 bg-white shadow-sm rounded-2xl w-full min-w-0">
-        <CardHeader className="border-b-2 border-emerald-100 bg-emerald-50/70 px-4 py-3 sm:px-6 sm:py-4">
-          <CardTitle className="text-sm sm:text-base font-black text-emerald-950">{t("topup.history_title")}</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-2 px-4 pb-5 pt-4 sm:px-6">
-          {(topups ?? []).length === 0 && (
-            <p className="py-4 text-xs sm:text-sm text-muted-foreground">{t("topup.no_history")}</p>
-          )}
-          {(topups ?? []).map((t2) => (
-            <div
-              key={t2.id}
-              className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 rounded-xl border border-slate-200 bg-white p-3 text-xs sm:text-sm min-w-0 shadow-2xs"
+        <CardHeader className="border-b-2 border-emerald-100 bg-emerald-50/70 px-4 py-3 sm:px-6 sm:py-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="text-sm sm:text-base font-black text-emerald-950">
+              {t("topup.history_title")} ({filteredTopups.length})
+            </CardTitle>
+            <Link
+              to="/historial"
+              className="text-xs font-bold text-emerald-700 hover:underline"
             >
-              <div className="min-w-0 flex-1">
-                <p className="font-bold text-slate-900 truncate">
-                  {t2.operator || t2.sku_code} · {t2.phone}
-                </p>
-                <p className="text-[11px] text-slate-500 truncate font-mono mt-0.5">
-                  {t2.reference} · {shortDate(t2.created_at)}
-                </p>
-              </div>
-              <div className="flex items-center gap-2.5 shrink-0 ml-auto sm:ml-0">
-                <div className="text-right">
-                  <p className="font-black text-slate-900 font-mono text-xs sm:text-sm">{money(Number(t2.amount), t2.currency)}</p>
-                  <p className="text-[10px] text-slate-500">{t("topup.received")}</p>
+              Ver historial completo →
+            </Link>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-[1fr_180px]">
+            <Input
+              placeholder="Buscar por referencia, teléfono u operador..."
+              value={historySearch}
+              onChange={(e) => setHistorySearch(e.target.value)}
+              className="bg-white h-9 text-xs sm:text-sm"
+            />
+            <Select value={historyStatus} onValueChange={setHistoryStatus}>
+              <SelectTrigger className="bg-white h-9 text-xs sm:text-sm">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">Todos los estados</SelectItem>
+                {TOPUP_STATUSES.map((s) => (
+                  <SelectItem key={s} value={s}>
+                    {STATUS_LABEL[s] ?? s}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-2.5 px-4 pb-5 pt-4 sm:px-6">
+          {filteredTopups.length === 0 && (
+            <p className="py-6 text-center text-xs sm:text-sm text-muted-foreground">
+              {t("topup.no_history")}
+            </p>
+          )}
+          {filteredTopups.map((t2) => {
+            const payAmt = Number(t2.pay_amount ?? t2.amount);
+            const payCur = t2.pay_currency || t2.currency;
+            const recvAmt = Number(t2.amount);
+            const recvCur = t2.currency;
+
+            return (
+              <div
+                key={t2.id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5 text-xs sm:text-sm min-w-0 shadow-2xs hover:bg-slate-50/70 transition-colors"
+              >
+                <div className="flex items-center gap-3 min-w-0 flex-1">
+                  <div className="grid size-9 shrink-0 place-items-center rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    <Smartphone className="size-4" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="font-bold text-slate-900 truncate">
+                      {t2.operator || t2.sku_code} · {t2.phone}
+                    </p>
+                    <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                      <span className="font-mono font-semibold text-slate-700">{t2.reference}</span>{" "}
+                      · {t2.origin_country || payCur} → {t2.country_code || recvCur} ·{" "}
+                      {paymentLabel(t2.payment_method || "wallet")} · {shortDate(t2.created_at)}
+                    </p>
+                  </div>
                 </div>
-                <Badge variant={t2.status === "completed" ? "default" : "secondary"} className="shrink-0 text-[10px] sm:text-xs">
-                  {STATUS_LABEL[t2.status] ?? t2.status}
-                </Badge>
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0 ml-auto">
+                  <div className="text-right">
+                    <p className="font-black text-slate-900 font-mono text-xs sm:text-sm">
+                      {money(payAmt, payCur)}
+                    </p>
+                    <p className="text-[11px] text-emerald-700 font-semibold font-mono">
+                      {t("topup.received")}: {money(recvAmt, recvCur)}
+                    </p>
+                  </div>
+                  <Badge
+                    className={TOPUP_STATUS_TONE[t2.status] ?? TOPUP_STATUS_TONE["pending"]}
+                    variant="secondary"
+                  >
+                    {STATUS_LABEL[t2.status] ?? t2.status}
+                  </Badge>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="gap-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold shadow-xs text-[11px] px-3 h-8"
+                    onClick={() => openTopupReceipt(t2, profile?.full_name || profile?.phone)}
+                  >
+                    <FileText className="size-3.5" />
+                    Generar recibo
+                  </Button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </CardContent>
       </Card>
     </div>

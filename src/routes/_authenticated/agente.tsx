@@ -93,12 +93,19 @@ import {
   STATUS_LABEL,
   STATUS_TONE,
   deliveryMethods,
+  deliveryLabel,
+  paymentLabel,
   citiesFor,
   quote,
   money,
   shortDate,
   type TransferStatus,
 } from "@/lib/remesa";
+import {
+  openTopupReceipt,
+  TOPUP_STATUS_LABEL,
+  TOPUP_STATUS_TONE,
+} from "@/lib/topup-receipt";
 
 const ALL_STATUSES: TransferStatus[] = [
   "created",
@@ -484,7 +491,7 @@ function Agente() {
 
     if (topupsBalance < numAmount || topupsBalance <= 0) {
       toast.error(
-        `Saldo insuficiente en tu Billetera de Recargas. Tu saldo actual es de ${topupsBalance.toLocaleString()} HTG y esta recarga requiere ${numAmount.toLocaleString()} HTG. Sin saldo no puedes realizar envíos.`,
+        `Saldo insuficiente en tu Billetera de Recargas. Tu saldo actual es de ${topupsBalance.toLocaleString()} ${agentCurrency} y esta recarga requiere ${numAmount.toLocaleString()} ${agentCurrency}. Sin saldo no puedes realizar envíos.`,
       );
       return;
     }
@@ -499,11 +506,11 @@ function Agente() {
           countryCode: "HT",
           phone: formattedPhone,
           payAmount: numAmount,
-          payCurrency: "HTG",
+          payCurrency: agentCurrency,
           topupAmount: numAmount,
-          topupCurrency: "HTG",
+          topupCurrency: agentCurrency,
           paymentMethod: "agent_wallet",
-          originCountry: "HT",
+          originCountry: countryInfo.code || "HT",
         },
       });
 
@@ -524,6 +531,18 @@ function Agente() {
   };
 
   const rows = useMemo(() => transfers ?? [], [transfers]);
+
+  // Filtrado de búsqueda para recargas
+  const filteredTopups = useMemo(() => {
+    const list = agentTopups ?? [];
+    if (!searchQuery.trim()) return list;
+    const q = searchQuery.toLowerCase().trim();
+    return list.filter((tp: any) =>
+      [tp.reference, tp.phone, tp.operator, tp.sku_code, tp.country_code, tp.origin_country]
+        .filter(Boolean)
+        .some((v) => String(v).toLowerCase().includes(q)),
+    );
+  }, [agentTopups, searchQuery]);
 
   // Filtrado de búsqueda
   const filteredRows = useMemo(() => {
@@ -930,73 +949,102 @@ function Agente() {
                     <span>Realizar Primera Recarga</span>
                   </Button>
                 </div>
+              ) : filteredTopups.length === 0 ? (
+                <div className="py-12 text-center text-xs text-muted-foreground">
+                  No se encontraron recargas que coincidan con tu búsqueda.
+                </div>
               ) : (
-                <div className="space-y-2">
-                  {agentTopups.map((topup: any) => {
+                <div className="space-y-3">
+                  {filteredTopups.map((topup: any) => {
                     const isDigicel = String(topup.operator).toLowerCase().includes("digicel");
+                    const payAmt = Number(topup.pay_amount ?? topup.amount ?? 0);
+                    const payCur = topup.pay_currency || topup.currency || agentCurrency;
+                    const recvAmt = Number(topup.amount ?? 0);
+                    const recvCur = topup.currency || agentCurrency;
+                    const originLabel = topup.origin_country || countryInfo.code || payCur;
+                    const destLabel = topup.country_code || recvCur;
+
                     return (
                       <div
                         key={topup.id}
-                        className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-2xl border-2 border-slate-200/90 bg-white hover:bg-slate-50 transition-colors shadow-2xs"
+                        className="flex flex-col gap-3 rounded-2xl border-2 border-slate-200/90 bg-white p-4 transition-all hover:bg-slate-50/80 shadow-2xs sm:flex-row sm:items-center sm:justify-between"
                       >
-                        <div className="flex items-center gap-3">
-                          <div
-                            className={`size-9 rounded-xl grid place-items-center shrink-0 ${
-                              isDigicel
-                                ? "bg-rose-50 text-rose-700 border-2 border-rose-200"
-                                : "bg-cyan-50 text-cyan-800 border-2 border-cyan-200"
-                            }`}
-                          >
-                            <Smartphone className="size-4" />
-                          </div>
-                          <div>
-                            <div className="flex items-center gap-2">
-                              <span className="font-bold text-sm text-slate-900 font-mono">
-                                {topup.phone}
-                              </span>
-                              <Badge
-                                variant="outline"
-                                className={
-                                  isDigicel
-                                    ? "bg-rose-50 text-rose-700 border-rose-300 text-[10px] font-bold"
-                                    : "bg-cyan-50 text-cyan-800 border-cyan-300 text-[10px] font-bold"
-                                }
-                              >
-                                {topup.operator || "Haití"}
-                              </Badge>
+                        {/* Información del Operador, Teléfono y Ruta */}
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <div
+                              className={`size-8 rounded-xl grid place-items-center shrink-0 ${
+                                isDigicel
+                                  ? "bg-rose-50 text-rose-700 border-2 border-rose-200"
+                                  : "bg-cyan-50 text-cyan-800 border-2 border-cyan-200"
+                              }`}
+                            >
+                              <Smartphone className="size-4" />
                             </div>
-                            <p className="text-[11px] text-slate-500 font-medium mt-0.5">
-                              Ref: <span className="font-mono font-bold text-slate-700">{topup.reference}</span> ·{" "}
-                              {new Date(topup.created_at).toLocaleDateString("es-ES", {
-                                day: "2-digit",
-                                month: "short",
-                                hour: "2-digit",
-                                minute: "2-digit",
-                              })}
+                            <p className="font-extrabold text-slate-900 text-sm sm:text-base font-mono">
+                              {topup.phone}
                             </p>
+                            <Badge
+                              variant="outline"
+                              className={
+                                isDigicel
+                                  ? "bg-rose-50 text-rose-700 border-rose-300 text-[10px] font-extrabold py-0.5"
+                                  : "bg-cyan-50 text-cyan-800 border-cyan-300 text-[10px] font-extrabold py-0.5"
+                              }
+                            >
+                              {topup.operator || topup.sku_code || "Telefonía"}
+                            </Badge>
+                            <Badge
+                              variant="outline"
+                              className="border-emerald-300 text-emerald-800 bg-emerald-50 text-[10px] font-extrabold py-0.5"
+                            >
+                              📱 {paymentLabel(topup.payment_method || "agent_wallet")}
+                            </Badge>
                           </div>
+
+                          <p className="text-xs text-slate-500 font-medium flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-bold text-slate-800">
+                              {topup.reference}
+                            </span>
+                            <span>·</span>
+                            <span className="font-semibold text-slate-700">
+                              {originLabel} → {destLabel}
+                            </span>
+                            <span>·</span>
+                            <span>{shortDate(topup.created_at)}</span>
+                          </p>
                         </div>
 
-                        <div className="text-right">
-                          <p className="font-black text-sm text-cyan-900 font-mono">
-                            {Number(topup.amount).toLocaleString()} HTG
-                          </p>
+                        {/* Montos, Estado y Recibo (igual a Envíos de Dinero) */}
+                        <div className="flex flex-wrap items-center gap-3 sm:justify-end">
+                          <div className="text-left sm:text-right">
+                            <p className="font-black text-slate-900 text-sm sm:text-base font-mono">
+                              {money(payAmt, payCur)}
+                            </p>
+                            <p className="text-xs font-bold text-emerald-700">
+                              Recibe: {money(recvAmt, recvCur)}
+                            </p>
+                          </div>
+
                           <Badge
-                            variant="outline"
-                            className={`text-[10px] mt-0.5 font-bold ${
-                              topup.status === "completed" || topup.status === "successful"
-                                ? "bg-emerald-50 text-emerald-800 border-emerald-300"
-                                : topup.status === "failed"
-                                  ? "bg-rose-50 text-rose-800 border-rose-300"
-                                  : "bg-amber-50 text-amber-800 border-amber-300"
-                            }`}
+                            className={
+                              TOPUP_STATUS_TONE[topup.status] ?? TOPUP_STATUS_TONE["pending"]
+                            }
+                            variant="secondary"
                           >
-                            {topup.status === "completed" || topup.status === "successful"
-                              ? "Completada"
-                              : topup.status === "failed"
-                                ? "Fallida"
-                                : "En proceso"}
+                            {TOPUP_STATUS_LABEL[topup.status] ?? topup.status}
                           </Badge>
+
+                          <Button
+                            size="sm"
+                            className="gap-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold shadow-xs hover:scale-105 active:scale-95 transition-all border border-emerald-500 text-xs px-3.5"
+                            onClick={() =>
+                              openTopupReceipt(topup, profile?.full_name || profile?.phone)
+                            }
+                          >
+                            <FileText className="size-3.5" />
+                            Generar recibo
+                          </Button>
                         </div>
                       </div>
                     );
@@ -1131,7 +1179,9 @@ function Agente() {
                             {isPositive
                               ? `+${Number(tx.amount).toLocaleString()}`
                               : Number(tx.amount).toLocaleString()}{" "}
-                            <span className="text-xs font-bold text-slate-500">HTG</span>
+                            <span className="text-xs font-bold text-slate-500">
+                              {String(tx.currency || agentCurrency).replace("_RECARGAS", "")}
+                            </span>
                           </p>
                         </div>
                       </div>
@@ -1728,7 +1778,7 @@ function Agente() {
                         : "bg-slate-100 border-slate-200 text-slate-700 hover:bg-slate-200"
                     }`}
                   >
-                    {preset} HTG
+                    {preset} {agentCurrency}
                   </button>
                 ))}
               </div>
@@ -1744,16 +1794,16 @@ function Agente() {
                   Billetera de Recargas
                 </span>
                 <span className="font-mono font-black text-cyan-900 text-base bg-cyan-100 border border-cyan-300 px-3 py-1 rounded-xl shadow-2xs">
-                  {topupsBalance.toLocaleString()} HTG
+                  {topupsBalance.toLocaleString()} {agentCurrency}
                 </span>
               </div>
               {Number(topupAmount) > 0 && Number(topupAmount) > topupsBalance ? (
                 <p className="text-rose-700 bg-rose-50 border border-rose-300 p-2.5 rounded-xl font-bold flex items-center gap-2 text-xs">
-                  ⚠️ Saldo insuficiente: Tienes {topupsBalance.toLocaleString()} HTG y esta recarga requiere {Number(topupAmount).toLocaleString()} HTG. Sin saldo en tu billetera de recargas no puedes realizar envíos.
+                  ⚠️ Saldo insuficiente: Tienes {topupsBalance.toLocaleString()} {agentCurrency} y esta recarga requiere {Number(topupAmount).toLocaleString()} {agentCurrency}. Sin saldo en tu billetera de recargas no puedes realizar envíos.
                 </p>
               ) : (
                 <p className="text-cyan-950/80 font-medium leading-relaxed">
-                  El monto ({Number(topupAmount) > 0 ? `${Number(topupAmount).toLocaleString()} HTG` : "en HTG"}) se descontará automáticamente de tu Billetera de Recargas.
+                  El monto ({Number(topupAmount) > 0 ? `${Number(topupAmount).toLocaleString()} ${agentCurrency}` : `en ${agentCurrency}`}) se descontará automáticamente de tu Billetera de Recargas.
                 </p>
               )}
             </div>
@@ -1946,6 +1996,32 @@ function Section({
                 <Badge className={STATUS_TONE[t.status as TransferStatus]} variant="secondary">
                   {STATUS_LABEL[t.status as TransferStatus]}
                 </Badge>
+
+                <Button
+                  size="sm"
+                  className="gap-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold shadow-xs hover:scale-105 active:scale-95 transition-all border border-emerald-500 text-xs px-3.5"
+                  onClick={() => {
+                    const w = window.open("", "_blank", "width=800,height=700");
+                    if (!w) {
+                      toast.error("Permite las ventanas emergentes.");
+                      return;
+                    }
+                    const safe = (v: unknown) =>
+                      String(v ?? "").replace(
+                        /[&<>"]/g,
+                        (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch] ?? ch,
+                      );
+                    const paymentName = paymentLabel(t.payment_method || "");
+                    const deliveryName = deliveryLabel(t.delivery_method || "");
+                    w.document.write(
+                      `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Recibo ${safe(t.reference)}</title><style>body{font:15px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;max-width:680px;margin:30px auto;padding:24px;color:#172033;background:#fff}.header{display:flex;align-items:center;justify-content:space-between;border-bottom:2px solid #02531C;padding-bottom:16px;margin-bottom:20px}.logo{height:46px;max-width:200px;object-fit:contain}.ref-bar{background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:10px 14px;margin-bottom:20px;font-size:14px;color:#166534;display:flex;justify-content:space-between}.row{display:flex;justify-content:space-between;border-bottom:1px solid #eee;padding:12px 0}.row span{color:#64748b}.row strong{color:#0f172a}.footer{text-align:center;font-size:12px;color:#94a3b8;margin-top:24px}.btn-print{background:#02531C;color:#fff;border:none;padding:12px 24px;border-radius:8px;font-weight:bold;cursor:pointer;font-size:15px;width:100%;margin-top:24px}.btn-print:hover{background:#014116}@media print{.btn-print{display:none}body{margin:0;padding:0}}</style></head><body><div class="header"><img src="${window.location.origin}/logo.png" alt="Tcho-Tcho" class="logo" onerror="this.style.display='none';document.getElementById('logo-fallback').style.display='block';" /><h1 id="logo-fallback" style="display:none;color:#02531C;margin:0;font-size:24px;">TCHO-TCHO</h1><div style="text-align:right;"><h2 style="margin:0;color:#02531C;font-size:18px;">Recibo de transacción</h2><span style="font-size:12px;color:#64748b;">Tcho-Tcho Digital Banking</span></div></div><div class="ref-bar"><span>Referencia: <strong>${safe(t.reference)}</strong></span><span>Fecha: ${safe(shortDate(t.created_at))}</span></div><div class="row"><span>Estado</span><strong style="color:#02531C;">${safe(STATUS_LABEL[t.status as TransferStatus] ?? t.status)}</strong></div><div class="row"><span>Destinatario</span><strong>${safe(t.recipient_name)}</strong></div>${t.recipient_phone ? `<div class="row"><span>Teléfono</span><strong>${safe(t.recipient_phone)}</strong></div>` : ""}<div class="row"><span>Países</span><strong>${safe(t.origin_country || t.send_currency || "MX")} → ${safe(t.destination_country || t.receive_currency || "HT")}</strong></div><div class="row"><span>Método de pago</span><strong>${safe(paymentName)}</strong></div>${t.delivery_method ? `<div class="row"><span>Método de entrega</span><strong>${safe(deliveryName)}</strong></div>` : ""}<div class="row"><span>Monto enviado</span><strong>${safe(money(Number(t.total_send || t.amount_send), t.send_currency))}</strong></div><div class="row"><span>Monto a recibir</span><strong style="color:#02531C;font-size:16px;">${safe(money(Number(t.amount_receive), t.receive_currency))}</strong></div><p class="footer">Recibo informativo de Tcho-Tcho Digital Banking.</p><button class="btn-print" onclick="window.print()">Imprimir / Guardar como PDF</button></body></html>`,
+                    );
+                    w.document.close();
+                  }}
+                >
+                  <FileText className="size-3.5" />
+                  Generar recibo
+                </Button>
 
                 {/* Botón de Acción Principal para el Administrador */}
                 {!readOnly && action && isAdmin && (

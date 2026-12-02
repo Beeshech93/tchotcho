@@ -1,10 +1,12 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { FileText, Smartphone, UserCheck } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useRealtimeInvalidate } from "@/hooks/useRealtimeInvalidate";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -13,26 +15,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { money, shortDate } from "@/lib/remesa";
-
-const TOPUP_STATUSES = ["pending", "processing", "completed", "failed", "refunded"] as const;
-type TopupStatus = (typeof TOPUP_STATUSES)[number];
-
-const LABEL: Record<TopupStatus, string> = {
-  pending: "Pendiente",
-  processing: "Procesando",
-  completed: "Completada",
-  failed: "Fallida",
-  refunded: "Reembolsada",
-};
-
-const TONE: Record<TopupStatus, string> = {
-  pending: "bg-amber-50 text-amber-900 border border-amber-300 font-bold",
-  processing: "bg-blue-50 text-blue-900 border border-blue-300 font-bold",
-  completed: "bg-emerald-50 text-emerald-900 border border-emerald-300 font-bold",
-  failed: "bg-rose-50 text-rose-900 border border-rose-300 font-bold",
-  refunded: "bg-slate-100 text-slate-800 border border-slate-300 font-semibold",
-};
+import { money, paymentLabel, shortDate } from "@/lib/remesa";
+import {
+  openTopupReceipt,
+  TOPUP_STATUSES,
+  TOPUP_STATUS_LABEL,
+  TOPUP_STATUS_TONE,
+  type TopupStatus,
+} from "@/lib/topup-receipt";
 
 export function TopupsPanel() {
   const qc = useQueryClient();
@@ -54,16 +44,38 @@ export function TopupsPanel() {
     },
   });
 
+  const { data: profiles } = useQuery({
+    queryKey: ["admin-profiles"],
+    queryFn: async () => (await supabase.from("profiles").select("id, full_name, phone")).data ?? [],
+  });
+
+  const profilesMap = useMemo(() => {
+    return new Map((profiles ?? []).map((p) => [p.id, p]));
+  }, [profiles]);
+
   const rows = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (data ?? []).filter((t) => {
       if (filter !== "all" && t.status !== filter) return false;
       if (!q) return true;
-      return [t.reference, t.phone, t.operator, t.sku_code, t.provider_ref]
+
+      const userProfile = t.user_id ? profilesMap.get(t.user_id) : null;
+      const agentName = userProfile?.full_name || userProfile?.phone || "";
+
+      return [
+        t.reference,
+        t.phone,
+        t.operator,
+        t.sku_code,
+        t.provider_ref,
+        t.country_code,
+        t.origin_country,
+        agentName,
+      ]
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(q));
     });
-  }, [data, search, filter]);
+  }, [data, search, filter, profilesMap]);
 
   const change = async (id: string, status: TopupStatus) => {
     setBusy(id);
@@ -86,12 +98,12 @@ export function TopupsPanel() {
     <Card>
       <CardHeader className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <CardTitle className="text-base">Recargas móviles</CardTitle>
+          <CardTitle className="text-base">Todas las recargas telefónicas</CardTitle>
           <Badge variant="secondary">{pending} pendientes</Badge>
         </div>
-        <div className="grid gap-2 sm:grid-cols-[1fr_180px]">
+        <div className="grid gap-2 sm:grid-cols-[1fr_200px]">
           <Input
-            placeholder="Buscar por referencia, teléfono u operador"
+            placeholder="Buscar por referencia, teléfono, operador o nombre del agente..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -103,7 +115,7 @@ export function TopupsPanel() {
               <SelectItem value="all">Todos los estados</SelectItem>
               {TOPUP_STATUSES.map((s) => (
                 <SelectItem key={s} value={s}>
-                  {LABEL[s]}
+                  {TOPUP_STATUS_LABEL[s]}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -115,44 +127,85 @@ export function TopupsPanel() {
         {!isLoading && rows.length === 0 && (
           <p className="text-sm text-muted-foreground">No hay recargas para este filtro.</p>
         )}
-        {rows.map((t) => (
-          <div
-            key={t.id}
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3"
-          >
-            <div className="min-w-0">
-              <p className="font-medium">
-                {t.operator || "Operador"} · {t.phone}
-              </p>
-              <p className="text-xs text-muted-foreground">
-                {t.reference} · {t.country_code} · {t.payment_method} · {shortDate(t.created_at)}
-              </p>
-              {t.status_detail && (
-                <p className="text-xs text-muted-foreground">{t.status_detail}</p>
-              )}
-            </div>
-            <p className="font-semibold">{money(Number(t.amount), t.currency)}</p>
-            <Badge className={TONE[t.status as TopupStatus]} variant="secondary">
-              {LABEL[t.status as TopupStatus] ?? t.status}
-            </Badge>
-            <Select
-              value={t.status}
-              disabled={busy === t.id}
-              onValueChange={(v) => void change(t.id, v as TopupStatus)}
+        {rows.map((t) => {
+          const userProfile = t.user_id ? profilesMap.get(t.user_id) : null;
+          const userName = userProfile?.full_name || userProfile?.phone || null;
+          const payAmount = Number(t.pay_amount ?? t.amount);
+          const payCurrency = t.pay_currency || t.currency;
+          const recvAmount = Number(t.amount);
+          const recvCurrency = t.currency;
+
+          return (
+            <div
+              key={t.id}
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3 hover:bg-card/70 transition-colors"
             >
-              <SelectTrigger className="h-9 w-[160px]">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {TOPUP_STATUSES.map((s) => (
-                  <SelectItem key={s} value={s}>
-                    {LABEL[s]}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        ))}
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <p className="font-semibold text-sm flex items-center gap-1.5">
+                    <Smartphone className="size-3.5 text-emerald-700 shrink-0" />
+                    <span>
+                      {t.operator || t.sku_code || "Operador"} · {t.phone}
+                    </span>
+                  </p>
+                  {userName && (
+                    <Badge className="bg-emerald-50 text-emerald-800 border-2 border-emerald-200 text-[11px] font-bold gap-1 py-0 px-2 shadow-2xs">
+                      <UserCheck className="size-3 text-emerald-700" />
+                      {t.payment_method === "agent_wallet" ? "Agente" : "Usuario"}: {userName}
+                    </Badge>
+                  )}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {t.reference} · {t.origin_country || payCurrency} → {t.country_code || recvCurrency}{" "}
+                  · {paymentLabel(t.payment_method || "wallet")} · {shortDate(t.created_at)}
+                </p>
+                {t.status_detail && (
+                  <p className="text-xs text-muted-foreground">{t.status_detail}</p>
+                )}
+              </div>
+
+              <div className="text-right">
+                <p className="font-semibold">{money(payAmount, payCurrency)}</p>
+                <p className="text-xs text-muted-foreground">
+                  {money(recvAmount, recvCurrency)}
+                </p>
+              </div>
+
+              <Badge
+                className={TOPUP_STATUS_TONE[t.status] ?? TOPUP_STATUS_TONE["pending"]}
+                variant="secondary"
+              >
+                {TOPUP_STATUS_LABEL[t.status] ?? t.status}
+              </Badge>
+
+              <Button
+                size="sm"
+                className="gap-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold shadow-xs hover:scale-105 active:scale-95 transition-all border border-emerald-500 text-xs px-3.5"
+                onClick={() => openTopupReceipt(t, userName)}
+              >
+                <FileText className="mr-1 size-4" />
+                Generar recibo
+              </Button>
+
+              <Select
+                value={t.status}
+                disabled={busy === t.id}
+                onValueChange={(v) => void change(t.id, v as TopupStatus)}
+              >
+                <SelectTrigger className="h-9 w-[170px]">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {TOPUP_STATUSES.map((s) => (
+                    <SelectItem key={s} value={s}>
+                      {TOPUP_STATUS_LABEL[s]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          );
+        })}
       </CardContent>
     </Card>
   );

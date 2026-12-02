@@ -20,7 +20,8 @@ import { getCountryInfoFromPhone } from "@/lib/phone";
 import { ensureUserCountryWallet } from "@/lib/agent-wallet.functions";
 import { Button } from "@/components/ui/button";
 import { SocialLinks } from "@/components/SocialLinks";
-import { shortDate } from "@/lib/remesa";
+import { shortDate, money } from "@/lib/remesa";
+import { openTopupReceipt, TOPUP_STATUS_LABEL } from "@/lib/topup-receipt";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import logoAsset from "@/assets/tchotcho-logo.png";
@@ -66,6 +67,20 @@ export function Dashboard() {
     queryFn: async () => {
       const { data } = await supabase
         .from("transfers")
+        .select("*")
+        .eq("user_id", user!.id)
+        .order("created_at", { ascending: false })
+        .limit(6);
+      return data ?? [];
+    },
+  });
+
+  const { data: recentTopups } = useQuery({
+    queryKey: ["my-recent-topups", user?.id],
+    enabled: !!user,
+    queryFn: async () => {
+      const { data } = await supabase
+        .from("topups")
         .select("*")
         .eq("user_id", user!.id)
         .order("created_at", { ascending: false })
@@ -128,32 +143,68 @@ export function Dashboard() {
 
   const displayName = profile?.full_name?.split(" ")[0] || "Usuario";
 
-  // Transacciones 100% reales en HTG
-  const displayTransfers = (transfers ?? []).map((tx) => ({
-    id: tx.id,
-    recipient: tx.recipient_name || "Destinatario en Haití",
-    service:
-      tx.delivery_method?.toLowerCase() === "moncash"
-        ? "MonCash Haití"
-        : tx.delivery_method?.toLowerCase() === "natcash"
-          ? "NatCash Haití"
-          : "Remesa Haití",
-    date: shortDate(tx.created_at),
-    amount: `${tx.receive_currency || "HTG"} ${Number(tx.amount_receive || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
-    status:
-      tx.status === "completed"
-        ? "Completado"
-        : tx.status === "cancelled"
-          ? "Cancelado"
-          : "En proceso",
-    statusColor:
-      tx.status === "completed"
-        ? "text-emerald-700 bg-emerald-50 border-emerald-200"
-        : tx.status === "cancelled"
-          ? "text-rose-700 bg-rose-50 border-rose-200"
-          : "text-amber-700 bg-amber-50 border-amber-200",
-    viewLink: `/transferencia/${tx.id}`,
-  }));
+  // Actividad reciente unificada: Envíos de dinero + Recargas telefónicas ordenadas por fecha
+  const displayActivity = useMemo(() => {
+    const trItems = (transfers ?? []).map((tx) => ({
+      kind: "transfer" as const,
+      id: `tr-${tx.id}`,
+      createdAt: tx.created_at,
+      title: tx.recipient_name || "Destinatario en Haití",
+      subtitle:
+        (tx.delivery_method?.toLowerCase() === "moncash"
+          ? "MonCash Haití"
+          : tx.delivery_method?.toLowerCase() === "natcash"
+            ? "NatCash Haití"
+            : "Remesa Haití") + ` • ${shortDate(tx.created_at)}`,
+      amount: money(Number(tx.amount_send || tx.amount_receive || 0), tx.send_currency || tx.receive_currency || "HTG"),
+      subAmount: money(Number(tx.amount_receive || 0), tx.receive_currency || "HTG"),
+      status:
+        tx.status === "completed"
+          ? "Completado"
+          : tx.status === "cancelled"
+            ? "Cancelado"
+            : "En proceso",
+      statusColor:
+        tx.status === "completed"
+          ? "text-emerald-700 bg-emerald-50 border-emerald-200"
+          : tx.status === "cancelled"
+            ? "text-rose-700 bg-rose-50 border-rose-200"
+            : "text-amber-700 bg-amber-50 border-amber-200",
+      viewLink: `/transferencia/${tx.id}`,
+      rawTopup: null as any,
+    }));
+
+    const tpItems = (recentTopups ?? []).map((tp) => {
+      const payAmt = Number(tp.pay_amount ?? tp.amount ?? 0);
+      const payCur = tp.pay_currency || tp.currency || "HTG";
+      const recvAmt = Number(tp.amount ?? 0);
+      const recvCur = tp.currency || "HTG";
+      const isDone = tp.status === "completed" || tp.status === "successful";
+      const isFail = tp.status === "failed" || tp.status === "cancelled";
+
+      return {
+        kind: "topup" as const,
+        id: `tp-${tp.id}`,
+        createdAt: tp.created_at,
+        title: `${tp.operator || tp.sku_code || "Recarga"} · ${tp.phone}`,
+        subtitle: `Recarga ${tp.country_code || ""} • ${shortDate(tp.created_at)}`,
+        amount: money(payAmt, payCur),
+        subAmount: money(recvAmt, recvCur),
+        status: TOPUP_STATUS_LABEL[tp.status] ?? tp.status,
+        statusColor: isDone
+          ? "text-emerald-700 bg-emerald-50 border-emerald-200"
+          : isFail
+            ? "text-rose-700 bg-rose-50 border-rose-200"
+            : "text-amber-700 bg-amber-50 border-amber-200",
+        viewLink: null as string | null,
+        rawTopup: tp,
+      };
+    });
+
+    return [...trItems, ...tpItems]
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(0, 8);
+  }, [transfers, recentTopups]);
 
   return (
     <div className="mx-auto max-w-3xl space-y-6 pb-24 md:pb-12 text-slate-900 selection:bg-[#DCFCE7] selection:text-[#15803D]">
@@ -322,42 +373,75 @@ export function Dashboard() {
           </Link>
         </div>
 
-        {/* Lista de transferencias */}
-        {displayTransfers.length > 0 ? (
+        {/* Lista unificada de envíos de dinero y recargas */}
+        {displayActivity.length > 0 ? (
           <div className="divide-y divide-slate-100">
-            {displayTransfers.map((tx) => (
-              <Link
-                key={tx.id}
-                to={tx.viewLink}
-                className="flex items-center justify-between py-3.5 hover:bg-slate-50 px-2 rounded-xl transition group"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-emerald-50 text-[#15803D] border border-emerald-100 group-hover:scale-105 transition">
-                    <Send className="size-4" />
+            {displayActivity.map((tx) =>
+              tx.kind === "transfer" && tx.viewLink ? (
+                <Link
+                  key={tx.id}
+                  to={tx.viewLink}
+                  className="flex items-center justify-between py-3.5 hover:bg-slate-50 px-2 rounded-xl transition group"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-emerald-50 text-[#15803D] border border-emerald-100 group-hover:scale-105 transition">
+                      <Send className="size-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-slate-900 truncate group-hover:text-[#15803D] transition">
+                        {tx.title}
+                      </p>
+                      <p className="text-[11px] text-slate-500 truncate">{tx.subtitle}</p>
+                    </div>
                   </div>
-                  <div className="min-w-0">
-                    <p className="text-xs font-extrabold text-slate-900 truncate group-hover:text-[#15803D] transition">
-                      {tx.recipient}
-                    </p>
-                    <p className="text-[11px] text-slate-500 truncate">
-                      {tx.service} • {tx.date}
-                    </p>
-                  </div>
-                </div>
 
-                <div className="text-right shrink-0 space-y-1">
-                  <p className="text-sm font-black text-slate-900 font-mono">{tx.amount}</p>
-                  <span
-                    className={cn(
-                      "inline-block text-[10px] font-bold px-2 py-0.5 rounded-full border",
-                      tx.statusColor,
-                    )}
-                  >
-                    {tx.status}
-                  </span>
-                </div>
-              </Link>
-            ))}
+                  <div className="text-right shrink-0 space-y-0.5">
+                    <p className="text-sm font-black text-slate-900 font-mono">{tx.amount}</p>
+                    <p className="text-[10px] text-slate-500 font-mono">{tx.subAmount}</p>
+                    <span
+                      className={cn(
+                        "inline-block text-[10px] font-bold px-2 py-0.5 rounded-full border",
+                        tx.statusColor,
+                      )}
+                    >
+                      {tx.status}
+                    </span>
+                  </div>
+                </Link>
+              ) : (
+                <button
+                  key={tx.id}
+                  type="button"
+                  onClick={() => openTopupReceipt(tx.rawTopup, profile?.full_name || profile?.phone)}
+                  className="w-full text-left flex items-center justify-between py-3.5 hover:bg-slate-50 px-2 rounded-xl transition group cursor-pointer"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-cyan-50 text-cyan-700 border border-cyan-100 group-hover:scale-105 transition">
+                      <Smartphone className="size-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-slate-900 truncate group-hover:text-cyan-700 transition">
+                        {tx.title}
+                      </p>
+                      <p className="text-[11px] text-slate-500 truncate">{tx.subtitle}</p>
+                    </div>
+                  </div>
+
+                  <div className="text-right shrink-0 space-y-0.5">
+                    <p className="text-sm font-black text-slate-900 font-mono">{tx.amount}</p>
+                    <p className="text-[10px] text-slate-500 font-mono">{tx.subAmount}</p>
+                    <span
+                      className={cn(
+                        "inline-block text-[10px] font-bold px-2 py-0.5 rounded-full border",
+                        tx.statusColor,
+                      )}
+                    >
+                      {tx.status}
+                    </span>
+                  </div>
+                </button>
+              ),
+            )}
           </div>
         ) : (
           <div className="py-8 text-center space-y-3 rounded-2xl bg-slate-50 border border-dashed border-slate-200 p-6">

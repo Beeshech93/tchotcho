@@ -84,6 +84,21 @@ export const PAYMENT_CATALOG: Record<string, Method> = {
     label: "Efectivo con agente",
     hint: "Solo pago en efectivo en ventanilla de agente",
   },
+  agent_wallet: {
+    value: "agent_wallet",
+    label: "Billetera de Agente",
+    hint: "Descontado del saldo operativo de agente",
+  },
+  wallet: {
+    value: "wallet",
+    label: "Billetera Tcho-Tcho",
+    hint: "Pago con saldo de billetera",
+  },
+  direct: {
+    value: "direct",
+    label: "Directa por Administrador",
+    hint: "Autorizado por Administrador",
+  },
   admin_direct: {
     value: "admin_direct",
     label: "Directa por Administrador",
