@@ -102,7 +102,9 @@ import {
   type TransferStatus,
 } from "@/lib/remesa";
 import {
+  formatPerformer,
   openTopupReceipt,
+  openTransferReceipt,
   TOPUP_STATUS_LABEL,
   TOPUP_STATUS_TONE,
 } from "@/lib/topup-receipt";
@@ -531,6 +533,36 @@ function Agente() {
   };
 
   const rows = useMemo(() => transfers ?? [], [transfers]);
+  const currentPerformerName = useMemo(
+    () => formatPerformer(profile, user?.email),
+    [profile, user?.email],
+  );
+
+  const relatedProfileIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const r of rows as any[]) {
+      if (r.user_id) ids.add(r.user_id);
+      if (r.agent_id) ids.add(r.agent_id);
+    }
+    return Array.from(ids);
+  }, [rows]);
+
+  const { data: relatedProfiles } = useQuery({
+    queryKey: ["agent-related-profiles", relatedProfileIds.join(",")],
+    enabled: relatedProfileIds.length > 0,
+    queryFn: async () => {
+      const { data } = await supabase
+        .from("profiles")
+        .select("id, full_name, phone")
+        .in("id", relatedProfileIds);
+      return data ?? [];
+    },
+  });
+
+  const profilesMap = useMemo(
+    () => new Map((relatedProfiles ?? []).map((p) => [p.id, p])),
+    [relatedProfiles],
+  );
 
   // Filtrado de búsqueda para recargas
   const filteredTopups = useMemo(() => {
@@ -906,6 +938,8 @@ function Agente() {
             cancel={cancel}
             isAdmin={isAdmin}
             currentUserId={user?.id}
+            currentPerformerName={currentPerformerName}
+            profilesMap={profilesMap}
           />
         </TabsContent>
 
@@ -1038,9 +1072,7 @@ function Agente() {
                           <Button
                             size="sm"
                             className="gap-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold shadow-xs hover:scale-105 active:scale-95 transition-all border border-emerald-500 text-xs px-3.5"
-                            onClick={() =>
-                              openTopupReceipt(topup, profile?.full_name || profile?.phone)
-                            }
+                            onClick={() => openTopupReceipt(topup, currentPerformerName)}
                           >
                             <FileText className="size-3.5" />
                             Generar recibo
@@ -1066,6 +1098,8 @@ function Agente() {
             cancel={cancel}
             isAdmin={isAdmin}
             currentUserId={user?.id}
+            currentPerformerName={currentPerformerName}
+            profilesMap={profilesMap}
             isClaimView
           />
         </TabsContent>
@@ -1081,6 +1115,8 @@ function Agente() {
             cancel={cancel}
             isAdmin={isAdmin}
             currentUserId={user?.id}
+            currentPerformerName={currentPerformerName}
+            profilesMap={profilesMap}
             readOnly
           />
         </TabsContent>
@@ -1886,6 +1922,7 @@ type Row = {
   destination_country: string;
   delivery_method: string;
   payment_method: string;
+  user_id?: string | null;
   agent_id: string | null;
   agent_commission_send: number | null;
   status: string;
@@ -1902,6 +1939,8 @@ function Section({
   readOnly,
   isAdmin,
   currentUserId,
+  currentPerformerName,
+  profilesMap,
   isClaimView,
 }: {
   title: string;
@@ -1913,6 +1952,8 @@ function Section({
   readOnly?: boolean | undefined;
   isAdmin?: boolean | undefined;
   currentUserId?: string | undefined;
+  currentPerformerName?: string | undefined;
+  profilesMap?: Map<string, { id: string; full_name: string | null; phone: string | null }> | undefined;
   isClaimView?: boolean | undefined;
 }) {
   const getAction = (t: Row) => {
@@ -2001,22 +2042,21 @@ function Section({
                   size="sm"
                   className="gap-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold shadow-xs hover:scale-105 active:scale-95 transition-all border border-emerald-500 text-xs px-3.5"
                   onClick={() => {
-                    const w = window.open("", "_blank", "width=800,height=700");
-                    if (!w) {
-                      toast.error("Permite las ventanas emergentes.");
-                      return;
-                    }
-                    const safe = (v: unknown) =>
-                      String(v ?? "").replace(
-                        /[&<>"]/g,
-                        (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch] ?? ch,
-                      );
-                    const paymentName = paymentLabel(t.payment_method || "");
-                    const deliveryName = deliveryLabel(t.delivery_method || "");
-                    w.document.write(
-                      `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Recibo ${safe(t.reference)}</title><style>body{font:15px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;max-width:680px;margin:30px auto;padding:24px;color:#172033;background:#fff}.header{display:flex;align-items:center;justify-content:space-between;border-bottom:2px solid #02531C;padding-bottom:16px;margin-bottom:20px}.logo{height:46px;max-width:200px;object-fit:contain}.ref-bar{background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:10px 14px;margin-bottom:20px;font-size:14px;color:#166534;display:flex;justify-content:space-between}.row{display:flex;justify-content:space-between;border-bottom:1px solid #eee;padding:12px 0}.row span{color:#64748b}.row strong{color:#0f172a}.footer{text-align:center;font-size:12px;color:#94a3b8;margin-top:24px}.btn-print{background:#02531C;color:#fff;border:none;padding:12px 24px;border-radius:8px;font-weight:bold;cursor:pointer;font-size:15px;width:100%;margin-top:24px}.btn-print:hover{background:#014116}@media print{.btn-print{display:none}body{margin:0;padding:0}}</style></head><body><div class="header"><img src="${window.location.origin}/logo.png" alt="Tcho-Tcho" class="logo" onerror="this.style.display='none';document.getElementById('logo-fallback').style.display='block';" /><h1 id="logo-fallback" style="display:none;color:#02531C;margin:0;font-size:24px;">TCHO-TCHO</h1><div style="text-align:right;"><h2 style="margin:0;color:#02531C;font-size:18px;">Recibo de transacción</h2><span style="font-size:12px;color:#64748b;">Tcho-Tcho Digital Banking</span></div></div><div class="ref-bar"><span>Referencia: <strong>${safe(t.reference)}</strong></span><span>Fecha: ${safe(shortDate(t.created_at))}</span></div><div class="row"><span>Estado</span><strong style="color:#02531C;">${safe(STATUS_LABEL[t.status as TransferStatus] ?? t.status)}</strong></div><div class="row"><span>Destinatario</span><strong>${safe(t.recipient_name)}</strong></div>${t.recipient_phone ? `<div class="row"><span>Teléfono</span><strong>${safe(t.recipient_phone)}</strong></div>` : ""}<div class="row"><span>Países</span><strong>${safe(t.origin_country || t.send_currency || "MX")} → ${safe(t.destination_country || t.receive_currency || "HT")}</strong></div><div class="row"><span>Método de pago</span><strong>${safe(paymentName)}</strong></div>${t.delivery_method ? `<div class="row"><span>Método de entrega</span><strong>${safe(deliveryName)}</strong></div>` : ""}<div class="row"><span>Monto enviado</span><strong>${safe(money(Number(t.total_send || t.amount_send), t.send_currency))}</strong></div><div class="row"><span>Monto a recibir</span><strong style="color:#02531C;font-size:16px;">${safe(money(Number(t.amount_receive), t.receive_currency))}</strong></div><p class="footer">Recibo informativo de Tcho-Tcho Digital Banking.</p><button class="btn-print" onclick="window.print()">Imprimir / Guardar como PDF</button></body></html>`,
-                    );
-                    w.document.close();
+                    const senderProfile = t.user_id ? profilesMap?.get(t.user_id) : null;
+                    const agentProfile = t.agent_id ? profilesMap?.get(t.agent_id) : null;
+                    const performerName = senderProfile
+                      ? formatPerformer(senderProfile)
+                      : t.user_id === currentUserId
+                        ? currentPerformerName
+                        : agentProfile
+                          ? formatPerformer(agentProfile)
+                          : currentPerformerName;
+                    const agentName = agentProfile
+                      ? formatPerformer(agentProfile)
+                      : t.agent_id === currentUserId
+                        ? currentPerformerName
+                        : null;
+                    openTransferReceipt(t, { performerName, agentName });
                   }}
                 >
                   <FileText className="size-3.5" />

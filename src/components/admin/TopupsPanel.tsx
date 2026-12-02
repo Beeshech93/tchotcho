@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/select";
 import { money, paymentLabel, shortDate } from "@/lib/remesa";
 import {
+  formatPerformer,
   openTopupReceipt,
   TOPUP_STATUSES,
   TOPUP_STATUS_LABEL,
@@ -130,6 +131,7 @@ export function TopupsPanel() {
         {rows.map((t) => {
           const userProfile = t.user_id ? profilesMap.get(t.user_id) : null;
           const userName = userProfile?.full_name || userProfile?.phone || null;
+          const performerLabel = formatPerformer(userProfile);
           const payAmount = Number(t.pay_amount ?? t.amount);
           const payCurrency = t.pay_currency || t.currency;
           const recvAmount = Number(t.amount);
@@ -181,7 +183,7 @@ export function TopupsPanel() {
               <Button
                 size="sm"
                 className="gap-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold shadow-xs hover:scale-105 active:scale-95 transition-all border border-emerald-500 text-xs px-3.5"
-                onClick={() => openTopupReceipt(t, userName)}
+                onClick={() => openTopupReceipt(t, performerLabel)}
               >
                 <FileText className="mr-1 size-4" />
                 Generar recibo

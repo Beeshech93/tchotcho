@@ -52,6 +52,7 @@ import { SocialNetworksPanel } from "@/components/admin/SocialNetworksPanel";
 import { ServicesPanel } from "@/components/admin/ServicesPanel";
 import { KycPanel } from "@/components/admin/KycPanel";
 import { TopupsPanel } from "@/components/admin/TopupsPanel";
+import { formatPerformer, openTransferReceipt } from "@/lib/topup-receipt";
 import { MigrationAnalysisPanel } from "@/components/admin/MigrationAnalysisPanel";
 import { adminCancelTransfer, adminSetTransferStatus } from "@/lib/transfers.functions";
 import { adminSaveExchangeRate } from "@/lib/exchange-rates.functions";
@@ -386,9 +387,14 @@ function TxPanel() {
           <p className="text-sm text-muted-foreground">No hay envíos para este filtro.</p>
         )}
         {rows.map((t) => {
+          const senderProfile = t.user_id ? profilesMap.get(t.user_id) : null;
           const agentId = (t as any).agent_id || (t.payment_method === "cash_agent" ? t.user_id : null);
           const agentProfile = agentId ? profilesMap.get(agentId) : null;
           const agentName = agentProfile?.full_name || agentProfile?.phone || (agentId ? "Agente autorizado" : null);
+          const performerName = formatPerformer(senderProfile || agentProfile, agentName);
+          const agentReceiptName = agentProfile
+            ? formatPerformer(agentProfile, agentName)
+            : agentName;
 
           return (
             <div
@@ -422,24 +428,12 @@ function TxPanel() {
               <Button
                 size="sm"
                 className="gap-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold shadow-xs hover:scale-105 active:scale-95 transition-all border border-emerald-500 text-xs px-3.5"
-                onClick={() => {
-                  const w = window.open("", "_blank", "width=800,height=700");
-                  if (!w) {
-                    toast.error("Permite las ventanas emergentes.");
-                    return;
-                  }
-                  const safe = (v: unknown) =>
-                    String(v ?? "").replace(
-                      /[&<>"]/g,
-                      (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch] ?? ch,
-                    );
-                  const paymentName = paymentLabel(t.payment_method || "");
-                  const deliveryName = deliveryLabel(t.delivery_method || "");
-                  w.document.write(
-                    `<!doctype html><html lang="es"><head><meta charset="utf-8"><title>Recibo ${safe(t.reference)}</title><style>body{font:15px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;max-width:680px;margin:30px auto;padding:24px;color:#172033;background:#fff}.header{display:flex;align-items:center;justify-content:space-between;border-bottom:2px solid #02531C;padding-bottom:16px;margin-bottom:20px}.logo{height:46px;max-width:200px;object-fit:contain}.ref-bar{background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:10px 14px;margin-bottom:20px;font-size:14px;color:#166534;display:flex;justify-content:space-between}.row{display:flex;justify-content:space-between;border-bottom:1px solid #eee;padding:12px 0}.row span{color:#64748b}.row strong{color:#0f172a}.footer{text-align:center;font-size:12px;color:#94a3b8;margin-top:24px}.btn-print{background:#02531C;color:#fff;border:none;padding:12px 24px;border-radius:8px;font-weight:bold;cursor:pointer;font-size:15px;width:100%;margin-top:24px}.btn-print:hover{background:#014116}@media print{.btn-print{display:none}body{margin:0;padding:0}}</style></head><body><div class="header"><img src="${window.location.origin}/logo.png" alt="Tcho-Tcho" class="logo" onerror="this.style.display='none';document.getElementById('logo-fallback').style.display='block';" /><h1 id="logo-fallback" style="display:none;color:#02531C;margin:0;font-size:24px;">TCHO-TCHO</h1><div style="text-align:right;"><h2 style="margin:0;color:#02531C;font-size:18px;">Recibo de transacción</h2><span style="font-size:12px;color:#64748b;">Tcho-Tcho Digital Banking</span></div></div><div class="ref-bar"><span>Referencia: <strong>${safe(t.reference)}</strong></span><span>Fecha: ${safe(shortDate(t.created_at))}</span></div><div class="row"><span>Estado</span><strong style="color:#02531C;">${safe(STATUS_LABEL[t.status as TransferStatus] ?? t.status)}</strong></div>${agentName ? `<div class="row"><span>Agente que procesó</span><strong style="color:#02531C;">${safe(agentName)}</strong></div>` : ""}<div class="row"><span>Destinatario</span><strong>${safe(t.recipient_name)}</strong></div>${t.recipient_phone ? `<div class="row"><span>Teléfono</span><strong>${safe(t.recipient_phone)}</strong></div>` : ""}<div class="row"><span>Países</span><strong>${safe(t.origin_country || t.send_currency || "MX")} → ${safe(t.destination_country || t.receive_currency || "HT")}</strong></div><div class="row"><span>Método de pago</span><strong>${safe(paymentName)}</strong></div>${t.delivery_method ? `<div class="row"><span>Método de entrega</span><strong>${safe(deliveryName)}</strong></div>` : ""}<div class="row"><span>Monto enviado</span><strong>${safe(money(Number(t.amount_send), t.send_currency))}</strong></div><div class="row"><span>Monto a recibir</span><strong style="color:#02531C;font-size:16px;">${safe(money(Number(t.amount_receive), t.receive_currency))}</strong></div><p class="footer">Recibo informativo de Tcho-Tcho Digital Banking.</p><button class="btn-print" onclick="window.print()">Imprimir / Guardar como PDF</button></body></html>`,
-                  );
-                  w.document.close();
-                }}
+                onClick={() =>
+                  openTransferReceipt(t, {
+                    performerName,
+                    agentName: agentReceiptName,
+                  })
+                }
               >
                 <FileText className="mr-2 size-4" />
                 Generar recibo

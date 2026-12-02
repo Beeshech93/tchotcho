@@ -21,7 +21,7 @@ import { ensureUserCountryWallet } from "@/lib/agent-wallet.functions";
 import { Button } from "@/components/ui/button";
 import { SocialLinks } from "@/components/SocialLinks";
 import { shortDate, money } from "@/lib/remesa";
-import { openTopupReceipt, TOPUP_STATUS_LABEL } from "@/lib/topup-receipt";
+import { formatPerformer, openTopupReceipt, TOPUP_STATUS_LABEL } from "@/lib/topup-receipt";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import logoAsset from "@/assets/tchotcho-logo.png";
@@ -412,7 +412,7 @@ export function Dashboard() {
                 <button
                   key={tx.id}
                   type="button"
-                  onClick={() => openTopupReceipt(tx.rawTopup, profile?.full_name || profile?.phone)}
+                  onClick={() => openTopupReceipt(tx.rawTopup, formatPerformer(profile, user?.email))}
                   className="w-full text-left flex items-center justify-between py-3.5 hover:bg-slate-50 px-2 rounded-xl transition group cursor-pointer"
                 >
                   <div className="flex items-center gap-3 min-w-0">

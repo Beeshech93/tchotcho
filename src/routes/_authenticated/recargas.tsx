@@ -44,6 +44,7 @@ import type { OxxoVoucher, SpeiReference } from "@/lib/mercadopago.server";
 import { money, paymentMethods, paymentLabel, shortDate } from "@/lib/remesa";
 import { TOPUP_COUNTRIES, findTopupCountry, prettyOperator } from "@/lib/topup-operators";
 import {
+  formatPerformer,
   openTopupReceipt,
   TOPUP_STATUSES,
   TOPUP_STATUS_TONE,
@@ -965,7 +966,7 @@ function Recargas() {
                     type="button"
                     size="sm"
                     className="gap-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold shadow-xs text-[11px] px-3 h-8"
-                    onClick={() => openTopupReceipt(t2, profile?.full_name || profile?.phone)}
+                    onClick={() => openTopupReceipt(t2, formatPerformer(profile, user?.email))}
                   >
                     <FileText className="size-3.5" />
                     Generar recibo

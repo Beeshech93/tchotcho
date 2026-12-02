@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { money, paymentLabel, shortDate, STATUS_TONE, type TransferStatus } from "@/lib/remesa";
 import {
+  formatPerformer,
   openTopupReceipt,
   TOPUP_STATUS_LABEL,
   TOPUP_STATUS_TONE,
@@ -129,7 +130,7 @@ function Historial() {
   }, [transferItems, topupItems, typeFilter, term]);
 
   const totalCount = transferItems.length + topupItems.length;
-  const userName = profile?.full_name || profile?.phone || null;
+  const userName = formatPerformer(profile, user?.email);
 
   return (
     <div className="mx-auto max-w-4xl space-y-4">
