@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
-import { FileText, Smartphone, UserCheck } from "lucide-react";
+import { FileText, Smartphone, Trash2, UserCheck } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useRealtimeInvalidate } from "@/hooks/useRealtimeInvalidate";
+import { adminDeleteAllTopups, adminDeleteTopup } from "@/lib/dingconnect.functions";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -31,6 +33,9 @@ export function TopupsPanel() {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"all" | TopupStatus>("all");
   const [busy, setBusy] = useState<string | null>(null);
+  const [deletingAll, setDeletingAll] = useState(false);
+  const deleteTopupFn = useServerFn(adminDeleteTopup);
+  const deleteAllTopupsFn = useServerFn(adminDeleteAllTopups);
 
   const { data, isLoading } = useQuery({
     queryKey: ["admin-topups"],
@@ -93,6 +98,50 @@ export function TopupsPanel() {
     qc.invalidateQueries({ queryKey: ["admin-topups"] });
   };
 
+  const invalidateTopupQueries = () => {
+    void qc.invalidateQueries({ queryKey: ["admin-topups"] });
+    void qc.invalidateQueries({ queryKey: ["topups"] });
+    void qc.invalidateQueries({ queryKey: ["agent-topups"] });
+    void qc.invalidateQueries({ queryKey: ["history-topups"] });
+    void qc.invalidateQueries({ queryKey: ["my-recent-topups"] });
+  };
+
+  const removeOne = async (id: string, reference: string) => {
+    if (!window.confirm(`¿Eliminar permanentemente la recarga ${reference}?`)) return;
+    setBusy(id);
+    try {
+      await deleteTopupFn({ data: { topupId: id } });
+      toast.success(`Recarga ${reference} eliminada`);
+      invalidateTopupQueries();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "No se pudo eliminar la recarga");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const removeAll = async () => {
+    const count = (data ?? []).length;
+    if (count === 0) return;
+    if (
+      !window.confirm(
+        `¿Confirmas eliminar permanentemente TODAS las transacciones de recargas (${count})? Esta acción no se puede deshacer.`,
+      )
+    ) {
+      return;
+    }
+    setDeletingAll(true);
+    try {
+      await deleteAllTopupsFn();
+      toast.success("Todas las transacciones de recargas fueron eliminadas");
+      invalidateTopupQueries();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "No se pudieron eliminar las recargas");
+    } finally {
+      setDeletingAll(false);
+    }
+  };
+
   const pending = (data ?? []).filter((t) => t.status === "pending").length;
 
   return (
@@ -100,7 +149,22 @@ export function TopupsPanel() {
       <CardHeader className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <CardTitle className="text-base">Todas las recargas telefónicas</CardTitle>
-          <Badge variant="secondary">{pending} pendientes</Badge>
+          <div className="flex items-center gap-2">
+            <Badge variant="secondary">{pending} pendientes</Badge>
+            {(data ?? []).length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                disabled={deletingAll}
+                onClick={() => void removeAll()}
+                className="gap-1.5 text-xs font-bold h-8 rounded-xl"
+              >
+                <Trash2 className="size-3.5" />
+                {deletingAll ? "Eliminando..." : "Eliminar todas"}
+              </Button>
+            )}
+          </div>
         </div>
         <div className="grid gap-2 sm:grid-cols-[1fr_200px]">
           <Input
@@ -205,6 +269,19 @@ export function TopupsPanel() {
                   ))}
                 </SelectContent>
               </Select>
+
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                disabled={busy === t.id}
+                onClick={() => void removeOne(t.id, t.reference)}
+                className="gap-1.5 h-9 px-3 rounded-xl text-xs font-bold"
+                title={`Eliminar recarga ${t.reference}`}
+              >
+                <Trash2 className="size-3.5" />
+                Eliminar
+              </Button>
             </div>
           );
         })}

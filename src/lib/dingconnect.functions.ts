@@ -643,3 +643,40 @@ export const dingSaveCredentials = createServerFn({ method: "POST" })
     }
     return { ok: true };
   });
+
+/** Eliminar una transacción de recarga específica (solo administradores). */
+export const adminDeleteTopup = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator((input: { topupId: string }) => {
+    if (!input?.topupId || typeof input.topupId !== "string") {
+      throw new Error("ID de recarga inválido");
+    }
+    return { topupId: input.topupId.trim() };
+  })
+  .handler(async ({ data, context }) => {
+    const { verifyIsAdmin } = await import("@/lib/admin.server");
+    const isAdmin = await verifyIsAdmin(context);
+    if (!isAdmin) throw new Error("No autorizado");
+
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { error } = await supabaseAdmin.from("topups").delete().eq("id", data.topupId);
+    if (error) throw new Error(error.message || "No se pudo eliminar la recarga");
+    return { ok: true as const };
+  });
+
+/** Eliminar todas las transacciones de recargas (solo administradores). */
+export const adminDeleteAllTopups = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }) => {
+    const { verifyIsAdmin } = await import("@/lib/admin.server");
+    const isAdmin = await verifyIsAdmin(context);
+    if (!isAdmin) throw new Error("No autorizado");
+
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { error } = await supabaseAdmin
+      .from("topups")
+      .delete()
+      .neq("id", "00000000-0000-0000-0000-000000000000");
+    if (error) throw new Error(error.message || "No se pudieron eliminar las recargas");
+    return { ok: true as const };
+  });
