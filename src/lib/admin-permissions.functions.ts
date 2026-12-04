@@ -60,13 +60,9 @@ export const ALL_ADMIN_TAB_IDS: AdminTabId[] = [
   "redes",
 ];
 
-const MASTER_ADMIN_EMAILS = ["charlesagency4@gmail.com", "lajanrapid26@gmail.com"];
+const MASTER_ADMIN_EMAILS = ["charlesagency4@gmail.com"];
 
-const MASTER_ADMIN_USER_IDS = [
-  "cca63804-b4c1-4221-bbd3-82258545f228",
-  "9b729a8e-b91c-430a-907c-969652b89f3b",
-  "0a1fec01-21c2-4af6-8e54-4b7ce6e2913c",
-];
+const MASTER_ADMIN_USER_IDS = ["cca63804-b4c1-4221-bbd3-82258545f228"];
 
 export function isMasterSuperAdmin(user: {
   id?: string;
@@ -77,11 +73,9 @@ export function isMasterSuperAdmin(user: {
   const email = String(user.email ?? "")
     .toLowerCase()
     .trim();
-  const phone = String(user.phone ?? "").replace(/\D/g, "");
   return (
     MASTER_ADMIN_EMAILS.includes(email) ||
-    (Boolean(user.id) && MASTER_ADMIN_USER_IDS.includes(String(user.id))) ||
-    phone === "529988100395"
+    (Boolean(user.id) && MASTER_ADMIN_USER_IDS.includes(String(user.id)))
   );
 }
 
@@ -97,15 +91,13 @@ export const getMyPermissions = createServerFn({ method: "GET" })
   .handler(async ({ context }): Promise<AdminPermissionsConfig> => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
-    // Verificar si es el Super Admin maestro por correo, teléfono o ID
+    // Verificar si es el Super Admin maestro por correo o ID
     const email = String(context.claims?.email ?? "")
       .toLowerCase()
       .trim();
-    const phone = String(context.claims?.phone ?? "").replace(/\D/g, "");
     if (
       MASTER_ADMIN_EMAILS.includes(email) ||
-      MASTER_ADMIN_USER_IDS.includes(context.userId) ||
-      phone === "529988100395"
+      MASTER_ADMIN_USER_IDS.includes(context.userId)
     ) {
       return { isSuperAdmin: true, allowedTabs: ALL_ADMIN_TAB_IDS };
     }

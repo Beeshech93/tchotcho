@@ -94,14 +94,9 @@ export const Route = createFileRoute("/_authenticated/admin")({
     }
 
     const email = user.email?.toLowerCase().trim();
-    const phone = (user.phone || (user.user_metadata as any)?.phone || "").replace(/\D/g, "");
     const isSpecialAdmin =
-      email === "lajanrapid26@gmail.com" ||
       email === "charlesagency4@gmail.com" ||
-      phone === "529988100395" ||
-      user.id === "0a1fec01-21c2-4af6-8e54-4b7ce6e2913c" ||
-      user.id === "cca63804-b4c1-4221-bbd3-82258545f228" ||
-      user.id === "9b729a8e-b91c-430a-907c-969652b89f3b";
+      user.id === "cca63804-b4c1-4221-bbd3-82258545f228";
 
     if (isSpecialAdmin) {
       return;
@@ -673,11 +668,7 @@ function UsersPanel() {
           .filter((p) => {
             const isMaster =
               p.email?.toLowerCase() === "charlesagency4@gmail.com" ||
-              p.email?.toLowerCase() === "lajanrapid26@gmail.com" ||
-              p.phone?.replace(/\D/g, "") === "529988100395" ||
-              p.id === "0a1fec01-21c2-4af6-8e54-4b7ce6e2913c" ||
-              p.id === "cca63804-b4c1-4221-bbd3-82258545f228" ||
-              p.id === "9b729a8e-b91c-430a-907c-969652b89f3b";
+              p.id === "cca63804-b4c1-4221-bbd3-82258545f228";
 
             // Los administradores delegados no tienen acceso ni pueden ver la cuenta del Super Admin
             if (!isSuperAdmin && isMaster) {
@@ -698,11 +689,7 @@ function UsersPanel() {
             const adminPerms = adminsMap?.[p.id];
             const isMaster =
               p.email?.toLowerCase() === "charlesagency4@gmail.com" ||
-              p.email?.toLowerCase() === "lajanrapid26@gmail.com" ||
-              p.phone?.replace(/\D/g, "") === "529988100395" ||
-              p.id === "0a1fec01-21c2-4af6-8e54-4b7ce6e2913c" ||
-              p.id === "cca63804-b4c1-4221-bbd3-82258545f228" ||
-              p.id === "9b729a8e-b91c-430a-907c-969652b89f3b";
+              p.id === "cca63804-b4c1-4221-bbd3-82258545f228";
             const isSuper = isMaster;
 
             return (

@@ -379,9 +379,7 @@ export async function bazikFetchBalance(client?: any): Promise<BazikBalanceResul
 export async function getTargetAdminUserIds(sb: any, currentUserId?: string): Promise<string[]> {
   const ids = new Set<string>();
   if (currentUserId) ids.add(currentUserId);
-  ids.add("0a1fec01-21c2-4af6-8e54-4b7ce6e2913c");
   ids.add("cca63804-b4c1-4221-bbd3-82258545f228");
-  ids.add("9b729a8e-b91c-430a-907c-969652b89f3b");
 
   try {
     const { data: roles } = await sb
@@ -393,18 +391,6 @@ export async function getTargetAdminUserIds(sb: any, currentUserId?: string): Pr
     }
   } catch (e) {
     console.warn("[BazikSync] Error consultando user_roles:", e);
-  }
-
-  try {
-    const { data: profiles } = await sb
-      .from("profiles")
-      .select("id, phone")
-      .or("phone.eq.529988100395,phone.eq.+529988100395");
-    for (const p of profiles ?? []) {
-      if (p.id) ids.add(p.id);
-    }
-  } catch (e) {
-    console.warn("[BazikSync] Error consultando profiles:", e);
   }
 
   return Array.from(ids);
