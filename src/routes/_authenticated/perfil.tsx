@@ -1,5 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
 import { useMemo, useState, useEffect } from "react";
 import { z } from "zod";
 import { toast } from "sonner";
@@ -43,7 +44,7 @@ import {
   playNotificationDing,
   setNotificationSoundEnabled,
 } from "@/lib/notification-sound";
-import { submitKycVerification } from "@/lib/kyc.functions";
+import { createKycUploadUrls, submitKycVerification } from "@/lib/kyc.functions";
 
 export const Route = createFileRoute("/_authenticated/perfil")({
   head: () => ({
@@ -57,7 +58,7 @@ export const Route = createFileRoute("/_authenticated/perfil")({
   component: Perfil,
 });
 
-const fileToBase64 = (file: File): Promise<string> =>
+const fileToBase64 = (file: File | Blob): Promise<string> =>
   new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.readAsDataURL(file);
@@ -65,10 +66,65 @@ const fileToBase64 = (file: File): Promise<string> =>
     reader.onerror = (error) => reject(error);
   });
 
+/**
+ * Comprime imágenes grandes de cámara móvil (ej. 5-12 MB) a un máximo de 1600px JPEG (~200-350 KB)
+ * manteniendo excelente legibilidad de documentos oficiales.
+ */
+async function compressImageForKyc(file: File): Promise<{ blob: Blob; name: string; contentType: string }> {
+  if (!file.type.startsWith("image/") || file.type === "image/svg+xml") {
+    return { blob: file, name: file.name || "documento.jpg", contentType: file.type || "application/octet-stream" };
+  }
+
+  try {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = (err) => reject(err);
+        image.src = objectUrl;
+      });
+
+      const maxDim = 1600;
+      let { width, height } = img;
+      if (width > maxDim || height > maxDim) {
+        const ratio = Math.min(maxDim / width, maxDim / height);
+        width = Math.round(width * ratio);
+        height = Math.round(height * ratio);
+      }
+
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        return { blob: file, name: file.name || "documento.jpg", contentType: file.type || "image/jpeg" };
+      }
+      ctx.drawImage(img, 0, 0, width, height);
+
+      const compressedBlob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), "image/jpeg", 0.82),
+      );
+      if (compressedBlob && compressedBlob.size > 0 && compressedBlob.size < file.size) {
+        const baseName = (file.name || "documento").replace(/\.[^.]+$/, "");
+        return { blob: compressedBlob, name: `${baseName}.jpg`, contentType: "image/jpeg" };
+      }
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  } catch {
+    // Si el navegador no puede decodificar el formato (ej. HEIC), usar el archivo original
+  }
+
+  return { blob: file, name: file.name || "documento.jpg", contentType: file.type || "image/jpeg" };
+}
+
 function Perfil() {
-  const { user, profile, roles, reload, isAdmin } = useProfile();
+  const { user, profile, roles, reload, isAdmin, isSuperAdmin, isSuperAgent } = useProfile();
   const { t } = useI18n();
   const qc = useQueryClient();
+  const createUploadUrlsFn = useServerFn(createKycUploadUrls);
+  const submitKycFn = useServerFn(submitKycVerification);
   const [savingProfile, setSavingProfile] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(isNotificationSoundEnabled);
   const [savingKyc, setSavingKyc] = useState(false);
@@ -201,30 +257,77 @@ function Perfil() {
       toast.error(t("profile.err_no_front"));
       return;
     }
-    if (frontFile.size > 10 * 1024 * 1024 || (backFile && backFile.size > 10 * 1024 * 1024)) {
+    if (frontFile.size > 15 * 1024 * 1024 || (backFile && backFile.size > 15 * 1024 * 1024)) {
       toast.error(t("profile.err_file_size"));
       return;
     }
 
     setSavingKyc(true);
     try {
-      // 1. Convertir imágenes a base64
-      const frontBase64 = await fileToBase64(frontFile);
-      const backBase64 = backFile ? await fileToBase64(backFile) : null;
+      // 1. Comprimir imágenes en el cliente para evitar errores por tamaño en celulares
+      const frontPrepared = await compressImageForKyc(frontFile);
+      const backPrepared = backFile ? await compressImageForKyc(backFile) : null;
 
-      // 2. Enviar a través de la función de servidor con permisos admin
-      const res = await submitKycVerification({
-        data: {
-          document_type: parsed.data.document_type,
-          document_number: parsed.data.document_number,
-          birth_date: parsed.data.birth_date,
-          address: parsed.data.address,
-          front_base64: frontBase64,
-          front_name: frontFile.name,
-          back_base64: backBase64,
-          back_name: backFile ? backFile.name : null,
-        },
-      });
+      let res: { success: boolean; submissionId: string; message: string };
+
+      try {
+        // 2. Ruta principal: Signed Upload URL directa a Storage (sin límites de payload ni errores de RLS)
+        const signed = await createUploadUrlsFn({
+          data: {
+            front_name: frontPrepared.name,
+            back_name: backPrepared ? backPrepared.name : null,
+          },
+        });
+
+        const { error: upFrontErr } = await supabase.storage
+          .from("kyc-documents")
+          .uploadToSignedUrl(signed.front.path, signed.front.token, frontPrepared.blob, {
+            contentType: frontPrepared.contentType,
+          });
+        if (upFrontErr) throw upFrontErr;
+
+        let backPath: string | null = null;
+        if (backPrepared && signed.back) {
+          const { error: upBackErr } = await supabase.storage
+            .from("kyc-documents")
+            .uploadToSignedUrl(signed.back.path, signed.back.token, backPrepared.blob, {
+              contentType: backPrepared.contentType,
+            });
+          if (upBackErr) throw upBackErr;
+          backPath = signed.back.path;
+        }
+
+        res = await submitKycFn({
+          data: {
+            document_type: parsed.data.document_type,
+            document_number: parsed.data.document_number,
+            birth_date: parsed.data.birth_date,
+            address: parsed.data.address,
+            front_path: signed.front.path,
+            back_path: backPath,
+            front_name: frontPrepared.name,
+            back_name: backPrepared ? backPrepared.name : null,
+          },
+        });
+      } catch (signedErr: any) {
+        console.warn("[KYC] Subida firmada falló, reintentando vía servidor con imagen comprimida:", signedErr);
+        // 3. Respaldo seguro vía servidor usando las imágenes ya comprimidas
+        const frontBase64 = await fileToBase64(frontPrepared.blob);
+        const backBase64 = backPrepared ? await fileToBase64(backPrepared.blob) : null;
+
+        res = await submitKycFn({
+          data: {
+            document_type: parsed.data.document_type,
+            document_number: parsed.data.document_number,
+            birth_date: parsed.data.birth_date,
+            address: parsed.data.address,
+            front_base64: frontBase64,
+            front_name: frontPrepared.name,
+            back_base64: backBase64,
+            back_name: backPrepared ? backPrepared.name : null,
+          },
+        });
+      }
 
       toast.success(res.message || t("profile.success_kyc"));
       setFrontFile(null);
@@ -232,54 +335,14 @@ function Perfil() {
       qc.invalidateQueries({ queryKey: ["kyc", user?.id] });
       void reload();
     } catch (err: any) {
-      console.warn("[KYC] Función de servidor falló, intentando subida directa:", err);
-      // Fallback a Storage cliente
-      try {
-        const stamp = Date.now();
-        const frontExt = frontFile.name.split(".").pop() || "jpg";
-        const frontPath = `${user!.id}/${stamp}-frente.${frontExt}`;
-        const { error: uploadFrontError } = await supabase.storage
-          .from("kyc-documents")
-          .upload(frontPath, frontFile, { upsert: true });
-        if (uploadFrontError) throw uploadFrontError;
-
-        let backPath: string | null = null;
-        if (backFile) {
-          const backExt = backFile.name.split(".").pop() || "jpg";
-          backPath = `${user!.id}/${stamp}-reverso.${backExt}`;
-          const { error: uploadBackError } = await supabase.storage
-            .from("kyc-documents")
-            .upload(backPath, backFile, { upsert: true });
-          if (uploadBackError) throw uploadBackError;
-        }
-
-        const { error: insError } = await supabase.from("kyc_submissions").insert({
-          user_id: user!.id,
-          ...parsed.data,
-          status: "pending",
-          document_photo_path: frontPath,
-          document_back_path: backPath,
-        });
-        if (insError) throw insError;
-
-        await supabase.from("profiles").update({ kyc_status: "pending" }).eq("id", user!.id);
-        toast.success(t("profile.success_kyc"));
-        setFrontFile(null);
-        setBackFile(null);
-        qc.invalidateQueries({ queryKey: ["kyc", user?.id] });
-        void reload();
-      } catch (fallbackErr: any) {
-        console.error("[KYC Error]:", fallbackErr);
-        const detail =
-          fallbackErr?.message || err?.message || t("profile.err_kyc_send");
-        toast.error(detail);
-      }
+      console.error("[KYC Error]:", err);
+      toast.error(err?.message || t("profile.err_kyc_send"));
     } finally {
       setSavingKyc(false);
     }
   };
 
-  const kyc = (profile?.kyc_status ?? "none") as KycStatus;
+  const kyc = (profile?.kyc_status || "none") as KycStatus;
 
   return (
     <div className="mx-auto max-w-3xl space-y-5 pb-16">
@@ -304,11 +367,15 @@ function Perfil() {
           <div className="flex items-center gap-1.5">
             {isAdmin && (
               <Badge className="bg-amber-500/15 text-amber-400 border-amber-500/30 gap-1 text-xs font-bold">
-                <Shield className="size-3" /> Super Admin
+                <Shield className="size-3" /> {isSuperAdmin ? "Super Admin" : "Administrador"}
               </Badge>
             )}
             <Badge variant="outline" className="text-xs">
-              {roles.includes("agent") ? t("nav.agent_portal") : t("profile.client_user")}
+              {isSuperAgent && !isAdmin
+                ? "Super Agente"
+                : roles.includes("agent")
+                  ? t("nav.agent_portal")
+                  : t("profile.client_user")}
             </Badge>
           </div>
         </CardHeader>
@@ -575,7 +642,7 @@ function Perfil() {
                     </div>
                   )}
 
-                  <form onSubmit={saveKyc} className="grid gap-4 sm:grid-cols-2 pt-1">
+                  <form onSubmit={saveKyc} noValidate className="grid gap-4 sm:grid-cols-2 pt-1">
                     <div className="space-y-1.5">
                       <Label htmlFor="document_type">{t("profile.doc_type")}</Label>
                       <Select value={docType} onValueChange={setDocType}>
@@ -639,13 +706,20 @@ function Perfil() {
                         <span>{t("profile.doc_front")} *</span>
                       </Label>
                       <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3 text-center hover:border-emerald-500 transition">
-                        {frontPreview ? (
+                        {frontFile ? (
                           <div className="space-y-2">
-                            <img
-                              src={frontPreview}
-                              alt="Frente"
-                              className="rounded-lg h-32 w-full object-contain mx-auto bg-white border"
-                            />
+                            {frontFile.type === "application/pdf" ? (
+                              <div className="rounded-lg h-32 w-full flex flex-col items-center justify-center gap-1.5 bg-white border text-slate-600">
+                                <FileText className="size-8 text-emerald-600" />
+                                <span className="text-xs font-bold">Documento PDF listo</span>
+                              </div>
+                            ) : (
+                              <img
+                                src={frontPreview ?? ""}
+                                alt="Frente"
+                                className="rounded-lg h-32 w-full object-contain mx-auto bg-white border"
+                              />
+                            )}
                             <div className="flex items-center justify-between text-xs">
                               <span className="truncate max-w-[150px] text-slate-600">{frontFile?.name}</span>
                               <Button
@@ -662,16 +736,14 @@ function Perfil() {
                         ) : (
                           <label htmlFor="doc-front" className="cursor-pointer block py-3">
                             <Upload className="size-6 mx-auto text-slate-400 mb-1" />
-                            <p className="text-xs font-semibold text-slate-700">Subir foto frontal</p>
-                            <p className="text-[10px] text-slate-400">JPG, PNG o WEBP (máx. 10MB)</p>
+                            <p className="text-xs font-semibold text-slate-700">Subir o tomar foto frontal</p>
+                            <p className="text-[10px] text-slate-400">JPG, PNG, WEBP o PDF (máx. 15MB)</p>
                             <input
                               id="doc-front"
                               type="file"
-                              accept="image/*"
-                              capture="environment"
+                              accept="image/*,application/pdf"
                               className="hidden"
                               onChange={(e) => setFrontFile(e.target.files?.[0] ?? null)}
-                              required={!frontFile}
                             />
                           </label>
                         )}
@@ -685,13 +757,20 @@ function Perfil() {
                         <span>{t("profile.doc_back")} (Opcional en pasaporte)</span>
                       </Label>
                       <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3 text-center hover:border-emerald-500 transition">
-                        {backPreview ? (
+                        {backFile ? (
                           <div className="space-y-2">
-                            <img
-                              src={backPreview}
-                              alt="Reverso"
-                              className="rounded-lg h-32 w-full object-contain mx-auto bg-white border"
-                            />
+                            {backFile.type === "application/pdf" ? (
+                              <div className="rounded-lg h-32 w-full flex flex-col items-center justify-center gap-1.5 bg-white border text-slate-600">
+                                <FileText className="size-8 text-emerald-600" />
+                                <span className="text-xs font-bold">Documento PDF listo</span>
+                              </div>
+                            ) : (
+                              <img
+                                src={backPreview ?? ""}
+                                alt="Reverso"
+                                className="rounded-lg h-32 w-full object-contain mx-auto bg-white border"
+                              />
+                            )}
                             <div className="flex items-center justify-between text-xs">
                               <span className="truncate max-w-[150px] text-slate-600">{backFile?.name}</span>
                               <Button
@@ -708,13 +787,12 @@ function Perfil() {
                         ) : (
                           <label htmlFor="doc-back" className="cursor-pointer block py-3">
                             <Upload className="size-6 mx-auto text-slate-400 mb-1" />
-                            <p className="text-xs font-semibold text-slate-700">Subir foto del reverso</p>
-                            <p className="text-[10px] text-slate-400">Reverso si aplica (máx. 10MB)</p>
+                            <p className="text-xs font-semibold text-slate-700">Subir o tomar foto del reverso</p>
+                            <p className="text-[10px] text-slate-400">Reverso si aplica (máx. 15MB)</p>
                             <input
                               id="doc-back"
                               type="file"
-                              accept="image/*"
-                              capture="environment"
+                              accept="image/*,application/pdf"
                               className="hidden"
                               onChange={(e) => setBackFile(e.target.files?.[0] ?? null)}
                             />

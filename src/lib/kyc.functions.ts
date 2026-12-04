@@ -2,16 +2,27 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 
-const submitKycSchema = z.object({
-  document_type: z.string().min(2),
-  document_number: z.string().trim().min(3).max(50),
-  birth_date: z.string().min(4),
-  address: z.string().trim().min(5).max(250),
-  front_base64: z.string().min(10),
+const createUploadUrlsSchema = z.object({
   front_name: z.string().default("frente.jpg"),
-  back_base64: z.string().optional().nullable(),
   back_name: z.string().optional().nullable(),
 });
+
+const submitKycSchema = z
+  .object({
+    document_type: z.string().min(2),
+    document_number: z.string().trim().min(3).max(50),
+    birth_date: z.string().min(4),
+    address: z.string().trim().min(5).max(250),
+    front_path: z.string().min(5).optional().nullable(),
+    back_path: z.string().min(5).optional().nullable(),
+    front_base64: z.string().min(10).optional().nullable(),
+    front_name: z.string().default("frente.jpg"),
+    back_base64: z.string().optional().nullable(),
+    back_name: z.string().optional().nullable(),
+  })
+  .refine((d) => Boolean(d.front_path || d.front_base64), {
+    message: "Debes adjuntar la foto frontal de tu documento de identidad.",
+  });
 
 const getDocUrlsSchema = z.object({
   submissionId: z.string().uuid(),
@@ -23,24 +34,102 @@ const reviewKycSchema = z.object({
   notes: z.string().trim().max(500).optional().nullable(),
 });
 
+const ALLOWED_EXTS = new Set(["jpg", "jpeg", "png", "webp", "heic", "heif", "pdf"]);
+
+function sanitizeExt(filename?: string | null): string {
+  const raw = (filename?.split(".").pop() || "jpg").toLowerCase().replace(/[^a-z0-9]/g, "");
+  return ALLOWED_EXTS.has(raw) ? raw : "jpg";
+}
+
+function validateOwnStoragePath(path: string, userId: string): string {
+  const cleaned = path.trim();
+  if (!cleaned.startsWith(`${userId}/`) || cleaned.includes("..")) {
+    throw new Error("Ruta de documento inválida.");
+  }
+  return cleaned;
+}
+
 function decodeBase64File(base64Str: string): { buffer: Buffer; contentType: string } {
-  let cleanBase64 = base64Str;
+  let cleanBase64 = base64Str.trim();
   let contentType = "image/jpeg";
 
-  const match = base64Str.match(/^data:([a-zA-Z0-9]+\/[a-zA-Z0-9-.+]+);base64,(.+)$/);
-  if (match) {
-    contentType = match[1] || "image/jpeg";
-    cleanBase64 = match[2] || "";
+  const commaIdx = cleanBase64.indexOf(",");
+  if (cleanBase64.startsWith("data:") && commaIdx !== -1) {
+    const header = cleanBase64.slice(5, commaIdx);
+    const mime = header.split(";")[0]?.trim();
+    if (mime && mime.includes("/")) {
+      contentType = mime;
+    }
+    cleanBase64 = cleanBase64.slice(commaIdx + 1);
   }
 
   const buffer = Buffer.from(cleanBase64, "base64");
+  if (buffer.length === 0) {
+    throw new Error("El archivo de imagen está vacío o dañado.");
+  }
   return { buffer, contentType };
 }
 
 /**
- * Envío de solicitud de verificación KYC por parte del usuario autenticado.
- * Usa supabaseAdmin para crear bucket si no existe, subir los archivos y
- * actualizar tanto kyc_submissions como profiles.kyc_status = 'pending'.
+ * Genera URLs firmadas de subida directa a Supabase Storage (`kyc-documents`)
+ * para el usuario autenticado (cliente, agente o super agente).
+ * Evita límites de tamaño de payload en serverless y evita errores de RLS en Storage.
+ */
+export const createKycUploadUrls = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator((input: z.infer<typeof createUploadUrlsSchema>) => createUploadUrlsSchema.parse(input))
+  .handler(async ({ data, context }) => {
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const userId = context.userId;
+
+    const { data: profile } = await supabaseAdmin
+      .from("profiles")
+      .select("kyc_status")
+      .eq("id", userId)
+      .maybeSingle();
+
+    if (profile?.kyc_status === "approved") {
+      throw new Error(
+        "Tu cuenta ya está verificada. Las cuentas con identidad aprobada no pueden cambiar ni reemplazar las fotos de sus documentos.",
+      );
+    }
+
+    const timestamp = Date.now();
+    const frontPath = `${userId}/${timestamp}-frente.${sanitizeExt(data.front_name)}`;
+    const { data: frontSigned, error: frontErr } = await supabaseAdmin.storage
+      .from("kyc-documents")
+      .createSignedUploadUrl(frontPath);
+
+    if (frontErr || !frontSigned?.token) {
+      console.error("[KYC Server] Error creando signed upload URL frontal:", frontErr);
+      throw new Error("No se pudo preparar la subida del documento frontal. Intenta nuevamente.");
+    }
+
+    let back: { path: string; token: string } | null = null;
+    if (data.back_name) {
+      const backPath = `${userId}/${timestamp}-reverso.${sanitizeExt(data.back_name)}`;
+      const { data: backSigned, error: backErr } = await supabaseAdmin.storage
+        .from("kyc-documents")
+        .createSignedUploadUrl(backPath);
+
+      if (backErr || !backSigned?.token) {
+        console.error("[KYC Server] Error creando signed upload URL reverso:", backErr);
+        throw new Error("No se pudo preparar la subida del documento reverso. Intenta nuevamente.");
+      }
+      back = { path: backPath, token: backSigned.token };
+    }
+
+    return {
+      front: { path: frontPath, token: frontSigned.token },
+      back,
+    };
+  });
+
+/**
+ * Envío de solicitud de verificación KYC por parte del usuario autenticado
+ * (cliente, agente o super agente).
+ * Soporta tanto rutas ya subidas vía Signed Upload URL (`front_path`/`back_path`)
+ * como subida directa en base64 (`front_base64`/`back_base64`).
  */
 export const submitKycVerification = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
@@ -52,57 +141,60 @@ export const submitKycVerification = createServerFn({ method: "POST" })
     // Verificar si el usuario ya tiene KYC aprobado
     const { data: profile } = await supabaseAdmin
       .from("profiles")
-      .select("kyc_status")
+      .select("id, kyc_status")
       .eq("id", userId)
       .maybeSingle();
 
     if (profile?.kyc_status === "approved") {
-      throw new Error("Tu cuenta ya está verificada. Las cuentas con identidad aprobada no pueden cambiar ni reemplazar las fotos de sus documentos.");
-    }
-
-    // Asegurar que el bucket kyc-documents exista
-    try {
-      await supabaseAdmin.storage.createBucket("kyc-documents", {
-        public: false,
-        fileSizeLimit: 15 * 1024 * 1024,
-      });
-    } catch {
-      // Ignorar si ya existe
+      throw new Error(
+        "Tu cuenta ya está verificada. Las cuentas con identidad aprobada no pueden cambiar ni reemplazar las fotos de sus documentos.",
+      );
     }
 
     const timestamp = Date.now();
-    const frontDecoded = decodeBase64File(data.front_base64);
-    const frontExt = (data.front_name.split(".").pop() || "jpg").toLowerCase().replace(/[^a-z0-9]/g, "");
-    const frontPath = `${userId}/${timestamp}-frente.${frontExt}`;
-
-    const { error: frontUploadError } = await supabaseAdmin.storage
-      .from("kyc-documents")
-      .upload(frontPath, frontDecoded.buffer, {
-        contentType: frontDecoded.contentType,
-        upsert: true,
-      });
-
-    if (frontUploadError) {
-      console.error("[KYC Server] Error subiendo foto frontal:", frontUploadError);
-      throw new Error("No se pudo subir la foto frontal del documento. Intenta nuevamente.");
-    }
-
+    let frontPath: string;
     let backPath: string | null = null;
-    if (data.back_base64) {
-      const backDecoded = decodeBase64File(data.back_base64);
-      const backExt = ((data.back_name || "reverso.jpg").split(".").pop() || "jpg").toLowerCase().replace(/[^a-z0-9]/g, "");
-      backPath = `${userId}/${timestamp}-reverso.${backExt}`;
 
-      const { error: backUploadError } = await supabaseAdmin.storage
+    if (data.front_path) {
+      frontPath = validateOwnStoragePath(data.front_path, userId);
+      if (data.back_path) {
+        backPath = validateOwnStoragePath(data.back_path, userId);
+      }
+    } else if (data.front_base64) {
+      const frontDecoded = decodeBase64File(data.front_base64);
+      frontPath = `${userId}/${timestamp}-frente.${sanitizeExt(data.front_name)}`;
+
+      const { error: frontUploadError } = await supabaseAdmin.storage
         .from("kyc-documents")
-        .upload(backPath, backDecoded.buffer, {
-          contentType: backDecoded.contentType,
+        .upload(frontPath, frontDecoded.buffer, {
+          contentType: frontDecoded.contentType,
           upsert: true,
         });
 
-      if (backUploadError) {
-        console.error("[KYC Server] Error subiendo foto trasera:", backUploadError);
+      if (frontUploadError) {
+        console.error("[KYC Server] Error subiendo foto frontal:", frontUploadError);
+        throw new Error(
+          `No se pudo subir la foto frontal del documento: ${frontUploadError.message}`,
+        );
       }
+
+      if (data.back_base64) {
+        const backDecoded = decodeBase64File(data.back_base64);
+        backPath = `${userId}/${timestamp}-reverso.${sanitizeExt(data.back_name || "reverso.jpg")}`;
+
+        const { error: backUploadError } = await supabaseAdmin.storage
+          .from("kyc-documents")
+          .upload(backPath, backDecoded.buffer, {
+            contentType: backDecoded.contentType,
+            upsert: true,
+          });
+
+        if (backUploadError) {
+          console.error("[KYC Server] Error subiendo foto trasera:", backUploadError);
+        }
+      }
+    } else {
+      throw new Error("Debes adjuntar la foto frontal de tu documento de identidad.");
     }
 
     // Insertar registro de solicitud
@@ -123,17 +215,31 @@ export const submitKycVerification = createServerFn({ method: "POST" })
 
     if (insertError) {
       console.error("[KYC Server] Error insertando submission:", insertError);
+      if (insertError.message?.includes("KYC_ALREADY_APPROVED")) {
+        throw new Error("Tu cuenta ya tiene una verificación aprobada.");
+      }
       throw new Error(`Error registrando solicitud: ${insertError.message}`);
     }
 
-    // Actualizar estado en perfil a 'pending'
-    const { error: profileError } = await supabaseAdmin
-      .from("profiles")
-      .update({ kyc_status: "pending" })
-      .eq("id", userId);
-
-    if (profileError) {
-      console.warn("[KYC Server] Advertencia al actualizar profiles.kyc_status:", profileError);
+    // Actualizar (o crear si faltara) estado en perfil a 'pending'
+    if (profile?.id) {
+      const { error: profileError } = await supabaseAdmin
+        .from("profiles")
+        .update({ kyc_status: "pending" })
+        .eq("id", userId);
+      if (profileError) {
+        console.warn("[KYC Server] Advertencia al actualizar profiles.kyc_status:", profileError);
+      }
+    } else {
+      const { error: upsertErr } = await supabaseAdmin.from("profiles").upsert({
+        id: userId,
+        full_name: String(context.claims?.user_metadata?.["full_name"] || ""),
+        phone: context.claims?.phone || context.claims?.user_metadata?.["phone"] || null,
+        kyc_status: "pending",
+      });
+      if (upsertErr) {
+        console.warn("[KYC Server] Advertencia al crear perfil para KYC:", upsertErr);
+      }
     }
 
     // Registrar evento de auditoría
@@ -189,7 +295,10 @@ export const adminGetKycSubmissions = createServerFn({ method: "POST" })
     const userIds = [...new Set(rows.map((r) => r.user_id).filter(Boolean))];
 
     // 2. Obtener perfiles para enriquecer con datos del cliente
-    let profilesMap: Record<string, { full_name: string | null; phone: string | null; kyc_status: string | null }> = {};
+    let profilesMap: Record<
+      string,
+      { full_name: string | null; phone: string | null; kyc_status: string | null }
+    > = {};
     if (userIds.length > 0) {
       const { data: profiles } = await supabaseAdmin
         .from("profiles")
