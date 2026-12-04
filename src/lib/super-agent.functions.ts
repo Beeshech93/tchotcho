@@ -252,7 +252,8 @@ export const addSubordinateAgent = createServerFn({ method: "POST" })
 
     // A. Si se envían datos para registrar un agente nuevo
     if (input.newAgent) {
-      const cleanEmail = input.newAgent.email.toLowerCase().trim();
+      const { assertRealEmail } = await import("@/lib/email-validation.server");
+      const cleanEmail = await assertRealEmail(input.newAgent.email);
       const cleanPhone = input.newAgent.phone.trim();
       const cleanName = input.newAgent.fullName.trim();
 
@@ -273,7 +274,7 @@ export const addSubordinateAgent = createServerFn({ method: "POST" })
       if (!foundUserId) {
         const createRes = await supabaseAdmin.auth.admin.createUser({
           email: cleanEmail,
-          email_confirm: true,
+          email_confirm: false,
           user_metadata: {
             full_name: cleanName,
             phone: cleanPhone,
@@ -746,8 +747,9 @@ export const registerSuperAgent = createServerFn({ method: "POST" })
     }
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { assertRealEmail } = await import("@/lib/email-validation.server");
 
-    const cleanEmail = input.email.toLowerCase().trim();
+    const cleanEmail = await assertRealEmail(input.email);
     const cleanPhone = input.phone.trim();
     const cleanName = input.fullName.trim();
 
@@ -767,11 +769,11 @@ export const registerSuperAgent = createServerFn({ method: "POST" })
       console.warn("[registerSuperAgent] listUsers check failed:", e);
     }
 
-    // 2. Si no existe, crearlo
+    // 2. Si no existe, crearlo (requiere confirmación desde su correo real)
     if (!targetUserId) {
       const createRes = await supabaseAdmin.auth.admin.createUser({
         email: cleanEmail,
-        email_confirm: true,
+        email_confirm: false,
         user_metadata: {
           full_name: cleanName,
           phone: cleanPhone,

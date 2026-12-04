@@ -41,6 +41,7 @@ import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { useI18n } from "@/lib/i18n";
 import { DIAL_COUNTRIES, expectedLengths, formatNational, validatePhone } from "@/lib/phone";
 import { requestPasswordResetEmail } from "@/lib/resend.functions";
+import { verifyRealEmail } from "@/lib/email-validation.functions";
 
 const searchSchema = z.object({ modo: z.enum(["ingreso", "registro"]).optional() });
 
@@ -85,6 +86,7 @@ function GoogleIcon() {
 function AuthPage() {
   const router = useRouter();
   const requestReset = useServerFn(requestPasswordResetEmail);
+  const verifyEmailFn = useServerFn(verifyRealEmail);
   const { t, lang } = useI18n();
   const { modo } = Route.useSearch();
   const [tab, setTab] = useState<"ingreso" | "registro">(
@@ -172,24 +174,37 @@ function AuthPage() {
     setLoading(true);
     try {
       if (mode === "registro") {
+        // 1. Verificar en el servidor que el correo sea real (no temporal, no prueba, dominio con MX activo)
+        const emailCheck = await verifyEmailFn({ data: { email: parsed.data.email } });
+        if (!emailCheck.ok) {
+          toast.error(emailCheck.reason);
+          return;
+        }
+
         const fullName = String(form.get("full_name") ?? "")
           .trim()
           .slice(0, 100);
         const { data: signUpData, error } = await supabase.auth.signUp({
-          email: parsed.data.email,
+          email: emailCheck.email,
           password: parsed.data.password,
           options: {
-            emailRedirectTo: window.location.origin,
+            emailRedirectTo: `${window.location.origin}/auth`,
             data: { full_name: fullName, phone, country: dial, language: lang },
           },
         });
         if (error) throw error;
 
+        // Si el correo ya estaba registrado y confirmado, Supabase devuelve identities vacío
+        if (signUpData?.user && Array.isArray(signUpData.user.identities) && signUpData.user.identities.length === 0) {
+          toast.error("Este correo electrónico ya está registrado. Inicia sesión o recupera tu contraseña.");
+          return;
+        }
+
         const { data: s } = await supabase.auth.getSession();
         const activeUser = s.session?.user || signUpData?.user;
 
         // Si se obtuvo usuario o sesión, asegurar guardado en profiles y billetera en la moneda de su país
-        if (activeUser) {
+        if (activeUser && s.session) {
           try {
             await supabase.from("profiles").upsert(
               {
@@ -217,7 +232,10 @@ function AuthPage() {
           toast.success(t("auth.created") || "¡Cuenta creada exitosamente!");
           router.navigate({ to: "/dashboard", replace: true });
         } else {
-          toast.success(t("auth.check_email") || "Revisa tu correo para confirmar tu cuenta.");
+          toast.success(
+            "Te enviamos un correo de verificación a tu dirección real. Revisa tu bandeja de entrada (o spam) y haz clic en el enlace para activar tu cuenta.",
+          );
+          setTab("ingreso");
         }
       } else {
         const { error } = await supabase.auth.signInWithPassword({
@@ -226,15 +244,24 @@ function AuthPage() {
         });
         if (error) {
           if (error.message.toLowerCase().includes("email not confirmed")) {
+            try {
+              await supabase.auth.resend({
+                type: "signup",
+                email: parsed.data.email,
+                options: { emailRedirectTo: `${window.location.origin}/auth` },
+              });
+            } catch {
+              // Ignorar límite de reenvío
+            }
             toast.error(
-              "Correo no confirmado en Supabase. Si eres admin, puedes confirmarlo en el panel o desactivar 'Confirm email' en Supabase.",
+              "Tu correo aún no ha sido verificado. Revisa tu bandeja de entrada (o carpeta de spam) y confirma el enlace que te enviamos.",
             );
           } else if (error.message.toLowerCase().includes("invalid login credentials")) {
             toast.error("Credenciales inválidas: revisa el correo o contraseña.");
           } else {
             toast.error(error.message);
           }
-          throw error;
+          return;
         }
         router.navigate({ to: "/dashboard", replace: true });
       }
