@@ -95,8 +95,8 @@ export const updateSocialNetworksConfig = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input: Partial<SocialNetworksConfig>) => input)
   .handler(async ({ data, context }) => {
-    const { verifyIsAdmin, verifyIsStaff } = await import("@/lib/admin.server");
-    const isAdmin = (await verifyIsAdmin(context)) || (await verifyIsStaff(context));
+    const { verifyIsAdmin } = await import("@/lib/admin.server");
+    const isAdmin = await verifyIsAdmin(context);
     if (!isAdmin) throw new Error("No tienes permisos para actualizar redes sociales");
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");

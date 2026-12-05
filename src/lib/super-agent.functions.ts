@@ -426,12 +426,12 @@ export const addSubordinateAgent = createServerFn({ method: "POST" })
       );
     }
 
-    // Asegurar que el usuario tenga estrictamente rol 'agent' (no super_agent ni admin)
+    // Asegurar que el usuario tenga estrictamente rol 'agent' (no admin)
     await supabaseAdmin
       .from("user_roles")
       .delete()
       .eq("user_id", finalTargetUserId)
-      .in("role", ["super_agent" as any, "admin" as any]);
+      .eq("role", "admin");
 
     const hasAgentRole = (existingRoles ?? []).some((r) => r.role === "agent");
     if (!hasAgentRole) {

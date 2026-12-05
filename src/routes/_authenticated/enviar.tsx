@@ -55,12 +55,6 @@ function Enviar() {
   const { data: countries } = useCountries();
   const { data: wallets } = useWallets();
 
-  const transfersWallet = useMemo(
-    () => (wallets ?? []).find((w) => w.currency === "HTG"),
-    [wallets],
-  );
-  const transfersBalance = Number(transfersWallet?.balance) || 0;
-
   const schema = useMemo(
     () =>
       z.object({
@@ -133,6 +127,22 @@ function Enviar() {
   const effectiveCfg = cfg && Number(cfg.rate) > 0 ? cfg : fbRate;
   const q = quote(Number(amount), effectiveCfg);
 
+  const agentCurrency = userCountryInfo.currency;
+  const transfersWallet = useMemo(
+    () =>
+      (wallets ?? []).find((w) => w.currency === sendCur) ??
+      (wallets ?? []).find((w) => w.currency === agentCurrency) ??
+      (wallets ?? []).find((w) => w.currency === recvCur) ??
+      (wallets ?? []).find((w) => w.currency === "HTG"),
+    [wallets, sendCur, agentCurrency, recvCur],
+  );
+  const transfersWalletCurrency = transfersWallet?.currency || agentCurrency || sendCur;
+  const transfersBalance = Number(transfersWallet?.balance) || 0;
+  const requiredTransferAmount = transfersWalletCurrency === sendCur ? q.total : q.receives;
+  const requiredTransferCurrency = transfersWalletCurrency === sendCur ? sendCur : recvCur;
+  const insufficientAgentBalance =
+    !isAdmin && isAgent && (transfersBalance <= 0 || requiredTransferAmount > transfersBalance);
+
   const changeOrigin = (code: string) => {
     setOrigin(code);
     setPayment(paymentMethods(code)[0]?.value ?? "card");
@@ -151,7 +161,7 @@ function Enviar() {
       toast.error(transfersMessage);
       return;
     }
-    if (!isAdmin && profile?.kyc_status !== "approved") {
+    if (!isAdmin && !isAgent && profile?.kyc_status !== "approved") {
       toast.error(t("send.kyc_none"));
       return;
     }
@@ -192,9 +202,9 @@ function Enviar() {
     // Las cuentas de agente y administradores envían directamente sin pasar por pasarelas externas (Stripe, Mercado Pago)
     if (isAgent || isAdmin) {
       if (isAgent && !isAdmin) {
-        if (transfersBalance <= 0 || transfersBalance < amountReceiveHtg) {
+        if (transfersBalance <= 0 || transfersBalance < requiredTransferAmount) {
           toast.error(
-            `Saldo insuficiente en tu billetera de agente (${transfersBalance.toLocaleString()} HTG). Esta operación requiere ${amountReceiveHtg.toLocaleString()} HTG. Como agente, no puedes realizar envíos sin saldo suficiente.`,
+            `Saldo insuficiente en tu billetera de agente (${transfersBalance.toLocaleString()} ${transfersWalletCurrency}). Esta operación requiere ${requiredTransferAmount.toLocaleString()} ${requiredTransferCurrency}. Como agente, no puedes realizar envíos sin saldo suficiente.`,
           );
           return;
         }
@@ -284,7 +294,7 @@ function Enviar() {
     );
   }
 
-  if (!isAdmin && profile?.kyc_status !== "approved") {
+  if (!isAdmin && !isAgent && profile?.kyc_status !== "approved") {
     return (
       <div className="mx-auto max-w-3xl space-y-5">
         <div className="flex items-center gap-2">
@@ -340,14 +350,14 @@ function Enviar() {
                 Modo Agente: Cobro de efectivo en ventanilla física.
               </p>
               <p className="text-xs text-emerald-800 font-medium mt-0.5">
-                La remesa se descuenta de tu Billetera de Envíos de Dinero ({transfersBalance.toLocaleString()} HTG disponibles).
+                La remesa se descuenta de tu Billetera de Envíos de Dinero ({transfersBalance.toLocaleString()} {transfersWalletCurrency} disponibles).
               </p>
             </div>
           </div>
           <div className="flex items-center gap-2 font-bold text-xs shrink-0">
             <span className="text-emerald-800 font-semibold">Saldo Envíos:</span>
             <span className="text-emerald-950 text-sm font-black bg-white px-2.5 py-1 rounded-xl border border-emerald-200 shadow-2xs">
-              {transfersBalance.toLocaleString()} HTG
+              {transfersBalance.toLocaleString()} {transfersWalletCurrency}
             </span>
           </div>
         </div>
@@ -590,9 +600,9 @@ function Enviar() {
         disabled={
           saving ||
           !cfg ||
-          (!isAdmin && profile?.kyc_status !== "approved") ||
+          (!isAdmin && !isAgent && profile?.kyc_status !== "approved") ||
           !transfersEnabled ||
-          (!isAdmin && isAgent && (transfersBalance <= 0 || q.receives > transfersBalance))
+          insufficientAgentBalance
         }
       >
         {!transfersEnabled
@@ -601,7 +611,7 @@ function Enviar() {
             ? t("send.creating")
             : isAdmin
               ? `⚡ Enviar transferencia directa (${money(q.total, sendCur)})`
-              : !isAdmin && isAgent && (transfersBalance <= 0 || q.receives > transfersBalance)
+              : insufficientAgentBalance
                 ? "Saldo insuficiente en Billetera de Envíos"
                 : `${t("send.confirm")} ${money(q.total, sendCur)}`}
       </Button>

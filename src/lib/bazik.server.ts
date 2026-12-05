@@ -385,7 +385,7 @@ export async function getTargetAdminUserIds(sb: any, currentUserId?: string): Pr
     const { data: roles } = await sb
       .from("user_roles")
       .select("user_id")
-      .in("role", ["admin", "super_admin"] as any);
+      .eq("role", "admin");
     for (const r of roles ?? []) {
       if (r.user_id) ids.add(r.user_id);
     }

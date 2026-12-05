@@ -667,36 +667,6 @@ function Agente() {
     );
   }
 
-  if (!isAdmin && profile?.kyc_status !== "approved") {
-    return (
-      <div className="mx-auto max-w-4xl space-y-5 p-4 sm:p-6">
-        <div className="flex items-center gap-2">
-          <Button
-            asChild
-            variant="ghost"
-            size="icon"
-            className="shrink-0"
-            aria-label="Volver al inicio"
-          >
-            <Link to="/dashboard">
-              <ArrowLeft className="size-5" />
-            </Link>
-          </Button>
-          <div>
-            <h1 className="text-2xl font-bold tracking-tight text-foreground">
-              {t("agent.title")}
-            </h1>
-            <p className="text-sm text-muted-foreground">
-              {t("agent.subtitle")}
-            </p>
-          </div>
-        </div>
-
-        <KycRequiredGate operationName="operar como agente y realizar transacciones" />
-      </div>
-    );
-  }
-
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       {/* Cabecera Principal */}
@@ -1439,20 +1409,20 @@ function Agente() {
 
       {/* Modal: Nueva Transacción en Efectivo en Ventanilla */}
       <Dialog open={openNewCashModal} onOpenChange={setOpenNewCashModal}>
-        <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto bg-white border border-slate-200 shadow-2xl rounded-3xl text-slate-900">
+        <DialogContent className="w-[calc(100vw-1.5rem)] max-w-lg max-h-[90vh] overflow-y-auto overflow-x-hidden p-4 sm:p-6 bg-white border border-slate-200 shadow-2xl rounded-3xl text-slate-900">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2.5 text-xl font-black text-slate-900">
-              <div className="size-8 rounded-xl bg-emerald-600 text-white grid place-items-center shadow-xs">
+            <DialogTitle className="flex items-center gap-2.5 text-lg sm:text-xl font-black text-slate-900">
+              <div className="size-8 rounded-xl bg-emerald-600 text-white grid place-items-center shadow-xs shrink-0">
                 <Banknote className="size-5" />
               </div>
-              Nueva Transacción en Efectivo
+              <span className="truncate">Nueva Transacción en Efectivo</span>
             </DialogTitle>
             <DialogDescription className="text-xs text-slate-600 font-medium">
               Ventanilla de agente: Recibe el efectivo en mano y registra el envío hacia Haití.
             </DialogDescription>
           </DialogHeader>
 
-          <form onSubmit={handleCreateCashTransfer} className="space-y-4 pt-2">
+          <form onSubmit={handleCreateCashTransfer} className="space-y-4 pt-2 min-w-0">
             {/* Aviso Solo Efectivo */}
             <div className="rounded-2xl bg-emerald-100/90 border-2 border-emerald-400 p-3.5 text-xs text-emerald-950 flex items-center gap-2.5 shadow-2xs">
               <ShieldCheck className="size-5 shrink-0 text-emerald-800" />
@@ -1607,24 +1577,24 @@ function Agente() {
             )}
 
             {/* Estado de Billetera de Envíos de Dinero */}
-            <div className="rounded-2xl border-2 border-emerald-300 bg-emerald-50/90 p-4 text-xs space-y-2 shadow-xs">
-              <div className="flex items-center justify-between">
+            <div className="rounded-2xl border-2 border-emerald-300 bg-emerald-50/90 p-3.5 sm:p-4 text-xs space-y-2 shadow-xs min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-black text-emerald-950 flex items-center gap-2 text-sm">
-                  <div className="size-7 rounded-lg bg-emerald-700 text-white grid place-items-center shadow-xs">
+                  <div className="size-7 rounded-lg bg-emerald-700 text-white grid place-items-center shadow-xs shrink-0">
                     <Banknote className="size-4" />
                   </div>
                   Billetera de Envíos de Dinero
                 </span>
-                <span className="font-mono font-black text-emerald-950 text-base bg-white border-2 border-emerald-400 px-3 py-1 rounded-xl shadow-2xs">
+                <span className="font-mono font-black text-emerald-950 text-sm sm:text-base bg-white border-2 border-emerald-400 px-3 py-1 rounded-xl shadow-2xs shrink-0">
                   {transfersBalance.toLocaleString()} {activeTransfersCurrency}
                 </span>
               </div>
               {!isAdmin && parsedAmount > 0 && requiredTransferAmount > transfersBalance ? (
-                <p className="text-rose-900 bg-rose-50 border-2 border-rose-300 p-2.5 rounded-xl font-bold flex items-center gap-2 text-xs">
+                <p className="text-rose-900 bg-rose-50 border-2 border-rose-300 p-2.5 rounded-xl font-bold break-words text-xs">
                   ⚠️ Saldo insuficiente: Tienes {transfersBalance.toLocaleString()} {activeTransfersCurrency} y esta operación requiere {requiredTransferAmount.toLocaleString()} {requiredTransferCurrency}. Sin saldo operativo no puedes realizar el envío.
                 </p>
               ) : (
-                <p className="text-emerald-950 font-bold leading-relaxed">
+                <p className="text-emerald-950 font-bold leading-relaxed break-words">
                   El monto ({parsedAmount > 0 ? `${requiredTransferAmount.toLocaleString()} ${requiredTransferCurrency}` : `en ${activeTransfersCurrency}`}) se descontará de tu Billetera de Envíos de Dinero.
                 </p>
               )}

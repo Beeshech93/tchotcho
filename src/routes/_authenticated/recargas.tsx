@@ -406,7 +406,7 @@ function Recargas() {
   const sendMut = useMutation({
     mutationFn: async () => {
       if (!topupsEnabled) throw new Error(topupsMessage);
-      if (!isAdmin && profile?.kyc_status !== "approved") throw new Error(t("topup.err_kyc"));
+      if (!isAdmin && !isAgent && profile?.kyc_status !== "approved") throw new Error(t("topup.err_kyc"));
       if (!operator) throw new Error(t("topup.err_operator"));
       if (!phone.trim()) throw new Error(t("topup.err_phone_empty"));
       if (!phoneCheck.ok || !phoneCheck.e164)
@@ -491,7 +491,7 @@ function Recargas() {
     );
   }
 
-  if (!isAdmin && profile?.kyc_status !== "approved") {
+  if (!isAdmin && !isAgent && profile?.kyc_status !== "approved") {
     return (
       <div className="mx-auto max-w-4xl space-y-5">
         <div className="flex items-center gap-2">
@@ -779,7 +779,7 @@ function Recargas() {
                 !topupsEnabled ||
                 sendMut.isPending ||
                 !phoneCheck.ok ||
-                (!isAdmin && profile?.kyc_status !== "approved") ||
+                (!isAdmin && !isAgent && profile?.kyc_status !== "approved") ||
                 missingRate ||
                 !providerAmountValid ||
                 (isAgent && (topupBalance <= 0 || insufficientTopupBalance))

@@ -1,24 +1,33 @@
 // Verificación de roles en el servidor. El userId ya viene validado por
-// requireSupabaseAuth; los roles se leen SOLO de la tabla user_roles
-// (nunca de correos, metadatos del usuario ni claims editables).
+// requireSupabaseAuth. Consultamos user_roles sin pasar valores fuera del enum
+// app_role (admin, agent, client) y también verificamos marcadores de Super Agente
+// / agente subordinado en integration_credentials.
 
 type Ctx = { supabase: any; userId: string; claims?: any };
 
-async function hasAnyRole(context: Ctx, roles: string[]): Promise<boolean> {
-  if (!context?.userId) return false;
+const MASTER_ADMIN_EMAIL = "charlesagency4@gmail.com";
+const MASTER_ADMIN_ID = "cca63804-b4c1-4221-bbd3-82258545f228";
+
+async function getUserRoleSet(context: Ctx): Promise<Set<string>> {
+  const roleSet = new Set<string>();
+  if (!context?.userId) return roleSet;
   try {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data } = await supabaseAdmin
+    const { data, error } = await supabaseAdmin
       .from("user_roles")
-      .select("id")
-      .eq("user_id", context.userId)
-      .in("role", roles as any)
-      .limit(1);
-    return Boolean(data && data.length > 0);
+      .select("role")
+      .eq("user_id", context.userId);
+    if (error) {
+      console.error("Error consultando user_roles:", error);
+    } else {
+      for (const row of data ?? []) {
+        if (row?.role) roleSet.add(String(row.role));
+      }
+    }
   } catch (e) {
     console.error("No se pudo verificar el rol", e);
-    return false;
   }
+  return roleSet;
 }
 
 export async function verifyIsAdmin(context: Ctx): Promise<boolean> {
@@ -26,12 +35,11 @@ export async function verifyIsAdmin(context: Ctx): Promise<boolean> {
   const email = String(context.claims?.email ?? "")
     .toLowerCase()
     .trim();
-  if (
-    email === "charlesagency4@gmail.com" ||
-    context.userId === "cca63804-b4c1-4221-bbd3-82258545f228"
-  )
+  if (email === MASTER_ADMIN_EMAIL || context.userId === MASTER_ADMIN_ID) {
     return true;
-  return hasAnyRole(context, ["admin"]);
+  }
+  const roles = await getUserRoleSet(context);
+  return roles.has("admin") || roles.has("super_admin");
 }
 
 export async function verifyIsStaff(context: Ctx): Promise<boolean> {
@@ -39,10 +47,60 @@ export async function verifyIsStaff(context: Ctx): Promise<boolean> {
   const email = String(context.claims?.email ?? "")
     .toLowerCase()
     .trim();
-  if (
-    email === "charlesagency4@gmail.com" ||
-    context.userId === "cca63804-b4c1-4221-bbd3-82258545f228"
-  )
+  if (email === MASTER_ADMIN_EMAIL || context.userId === MASTER_ADMIN_ID) {
     return true;
-  return hasAnyRole(context, ["admin", "agent", "super_agent"]);
+  }
+
+  const roles = await getUserRoleSet(context);
+  if (
+    roles.has("admin") ||
+    roles.has("super_admin") ||
+    roles.has("agent") ||
+    roles.has("super_agent")
+  ) {
+    return true;
+  }
+
+  // Verificar marcadores de Super Agente / Agente subordinado en integration_credentials
+  try {
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: creds } = await supabaseAdmin
+      .from("integration_credentials")
+      .select("name, value")
+      .in("name", [
+        `SUPER_AGENT_ROLE_${context.userId}`,
+        `AGENT_PARENT_SUPER_AGENT_${context.userId}`,
+      ]);
+
+    if (creds && creds.length > 0) {
+      for (const c of creds) {
+        if (
+          c.name === `SUPER_AGENT_ROLE_${context.userId}` &&
+          (c.value === "true" || c.value === "active")
+        ) {
+          return true;
+        }
+        if (c.name === `AGENT_PARENT_SUPER_AGENT_${context.userId}` && c.value) {
+          return true;
+        }
+      }
+    }
+
+    // Respaldo: metadata autorizada al crear el agente desde Admin / Super Agente
+    const { data: authData } = await supabaseAdmin.auth.admin.getUserById(context.userId);
+    const meta = (authData?.user?.user_metadata ?? {}) as Record<string, any>;
+    if (
+      meta["role"] === "agent" ||
+      meta["role"] === "super_agent" ||
+      meta["role"] === "admin" ||
+      meta["is_super_agent"] === true ||
+      Boolean(meta["parent_super_agent_id"])
+    ) {
+      return true;
+    }
+  } catch (e) {
+    console.warn("[verifyIsStaff] fallback check failed:", e);
+  }
+
+  return false;
 }

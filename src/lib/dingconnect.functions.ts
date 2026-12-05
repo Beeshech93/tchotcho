@@ -37,11 +37,12 @@ export const dingSendTopup = createServerFn({ method: "POST" })
     if (!validation.ok) throw new Error(validation.reason);
 
     const { verifyIsAdmin, verifyIsStaff } = await import("@/lib/admin.server");
-    const isAdminUser = (await verifyIsAdmin(context)) || (await verifyIsStaff(context));
+    const isAdminUser = await verifyIsAdmin(context);
+    const isStaffUser = isAdminUser || (await verifyIsStaff(context));
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
-    if (!isAdminUser) {
-      // Regla obligatoria: Todas las cuentas no-admin deben verificar su identidad antes de operar
+    if (!isStaffUser) {
+      // Regla obligatoria para clientes: deben verificar su identidad antes de operar
       const { data: callerProfile } = await supabaseAdmin
         .from("profiles")
         .select("kyc_status")
@@ -308,10 +309,11 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { verifyIsAdmin, verifyIsStaff } = await import("@/lib/admin.server");
-    const isAdminUser = (await verifyIsAdmin(context)) || (await verifyIsStaff(context));
+    const isAdminUser = await verifyIsAdmin(context);
+    const isStaffUser = isAdminUser || (await verifyIsStaff(context));
 
-    if (!isAdminUser) {
-      // Regla obligatoria: Todas las cuentas no-admin deben verificar su identidad antes de operar
+    if (!isStaffUser) {
+      // Regla obligatoria para clientes: deben verificar su identidad antes de operar
       const { data: callerProfile } = await supabaseAdmin
         .from("profiles")
         .select("kyc_status")
@@ -409,14 +411,8 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
         "@/lib/wallet-storage.server"
       );
 
-      // Verificar que el usuario tenga rol de agente o admin
-      const { data: roleRows } = await supabaseAdmin
-        .from("user_roles")
-        .select("role")
-        .eq("user_id", context.userId)
-        .in("role", ["agent", "super_agent", "admin"]);
-
-      if (!roleRows || roleRows.length === 0) {
+      // Verificar que el usuario tenga rol autorizado de agente, super agente o admin
+      if (!isStaffUser) {
         throw new Error("Solo agentes autorizados pueden enviar recargas desde su Billetera de Recargas.");
       }
 
