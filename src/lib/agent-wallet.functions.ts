@@ -260,18 +260,15 @@ export const adminAdjustAgentBalance = createServerFn({ method: "POST" })
       ? `${customNote} (${walletLabel} · Por: ${adminName})`
       : `Saldo ${input.amount > 0 ? "acreditado" : "ajustado"} (${actionLabel} ${baseCurrency}) en ${walletLabel} por Admin: ${adminName}`;
 
-    try {
-      await (supabaseAdmin.from("wallet_transactions") as any).insert({
-        wallet_id: wallet.id,
-        user_id: input.agentUserId,
-        kind: input.amount > 0 ? "admin_deposit" : "admin_deduct",
-        amount: input.amount,
-        currency: targetCurrency,
-        description: desc,
-      });
-    } catch (txErr) {
-      console.warn("[adminAdjustAgentBalance] Non-fatal transaction log error:", txErr);
-    }
+    const { recordWalletTx } = await import("@/lib/wallet-storage.server");
+    await recordWalletTx(supabaseAdmin, {
+      userId: input.agentUserId,
+      walletId: wallet.id,
+      kind: input.amount > 0 ? "admin_deposit" : "admin_deduct",
+      amount: input.amount,
+      currency: targetCurrency,
+      description: desc,
+    });
 
     return {
       ok: true,

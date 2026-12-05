@@ -488,26 +488,44 @@ export const agentCreateCashTransfer = createServerFn({ method: "POST" })
 
     // REGLA AGENTES: Sin saldo en su Billetera de Envíos de Dinero no pueden enviar nada.
     // Los administradores no requieren saldo.
-    let agentWallet: { id: string; balance: number; currency: string } | null = null;
+    const { getUserWallet, setUserWalletBalance, recordWalletTx } = await import(
+      "@/lib/wallet-storage.server"
+    );
+    let agentWallet: Awaited<ReturnType<typeof getUserWallet>> = null;
+    let deductAmount = totalSend;
     if (!isAdminData) {
-      const { data: w } = await supabaseAdmin
-        .from("wallets")
-        .select("id, balance, currency")
-        .eq("user_id", context.userId)
-        .eq("currency", dc.currency)
-        .maybeSingle();
+      // 1. Buscar billetera en la moneda de envío (ej. MXN, DOP, USD, CLP) — real o virtual
+      const sendWallet = await getUserWallet(supabaseAdmin, context.userId, oc.currency);
+      // 2. Respaldo en moneda de destino (HTG) si el agente opera con saldo HTG
+      const recvWallet =
+        dc.currency !== oc.currency
+          ? await getUserWallet(supabaseAdmin, context.userId, dc.currency)
+          : null;
 
-      agentWallet = w;
+      if (sendWallet && sendWallet.balance >= totalSend) {
+        agentWallet = sendWallet;
+        deductAmount = totalSend;
+      } else if (recvWallet && recvWallet.balance >= amountReceive) {
+        agentWallet = recvWallet;
+        deductAmount = amountReceive;
+      } else if (sendWallet) {
+        agentWallet = sendWallet;
+        deductAmount = totalSend;
+      } else if (recvWallet) {
+        agentWallet = recvWallet;
+        deductAmount = amountReceive;
+      }
+
       if (!agentWallet) {
         throw new Error(
-          "No tienes activa tu Billetera de Envíos de Dinero. Como agente, no puedes realizar transferencias sin saldo operativo asignado por un administrador.",
+          `No tienes activa tu Billetera de Envíos de Dinero (${oc.currency}). Como agente, no puedes realizar transferencias sin saldo operativo asignado por un administrador.`,
         );
       }
 
       const currentBal = Number(agentWallet.balance) || 0;
-      if (currentBal < amountReceive || currentBal <= 0) {
+      if (currentBal < deductAmount || currentBal <= 0) {
         throw new Error(
-          `Saldo insuficiente en tu Billetera de Envíos de Dinero. Tu saldo actual es de ${currentBal.toLocaleString()} HTG y esta operación requiere ${amountReceive.toLocaleString()} HTG. Como agente, no puedes realizar transacciones sin saldo suficiente.`,
+          `Saldo insuficiente en tu Billetera de Envíos de Dinero. Tu saldo actual es de ${currentBal.toLocaleString()} ${agentWallet.currency} y esta operación requiere ${deductAmount.toLocaleString()} ${agentWallet.currency}. Como agente, no puedes realizar transacciones sin saldo suficiente.`,
         );
       }
     }
@@ -567,20 +585,23 @@ export const agentCreateCashTransfer = createServerFn({ method: "POST" })
       message: `Envío en procesamiento automático hacia ${data.deliveryMethod.toUpperCase()}.`,
     });
 
-    // Descontar saldo de la Billetera de Envíos de Dinero del agente
+    // Descontar saldo de la Billetera de Envíos de Dinero del agente (real o virtual)
     if (!isAdminData && agentWallet) {
       const currentBal = Number(agentWallet.balance) || 0;
-      const nextBal = Math.round((currentBal - amountReceive) * 100) / 100;
-      await supabaseAdmin
-        .from("wallets")
-        .update({ balance: nextBal, updated_at: new Date().toISOString() })
-        .eq("id", agentWallet.id);
+      const nextBal = Math.round((currentBal - deductAmount) * 100) / 100;
+      agentWallet = await setUserWalletBalance(
+        supabaseAdmin,
+        context.userId,
+        agentWallet.currency,
+        nextBal,
+        agentWallet,
+      );
 
-      await supabaseAdmin.from("wallet_transactions").insert({
-        wallet_id: agentWallet.id,
-        user_id: context.userId,
+      await recordWalletTx(supabaseAdmin, {
+        userId: context.userId,
+        walletId: agentWallet.id,
         kind: "agent_transfer_out",
-        amount: -amountReceive,
+        amount: -deductAmount,
         currency: agentWallet.currency,
         description: `Envío ${data.deliveryMethod.toUpperCase()} a ${data.recipientPhone} (Ref: ${newTransfer.reference})`,
       });
@@ -604,50 +625,32 @@ export const agentCreateCashTransfer = createServerFn({ method: "POST" })
           if (superAgentId && commPct > 0) {
             const superCommission = Math.round(data.amountSend * (commPct / 100) * 100) / 100;
             if (superCommission > 0) {
-              // Buscar o inicializar billetera del Super Agente en la moneda enviada
-              const { data: superWallets } = await supabaseAdmin
-                .from("wallets")
-                .select("id, balance")
-                .eq("user_id", superAgentId)
-                .eq("currency", oc.currency);
+              // Buscar o inicializar billetera del Super Agente en la moneda enviada (real o virtual)
+              const existingSuperW = await getUserWallet(supabaseAdmin, superAgentId, oc.currency);
+              const newSuperBal =
+                Math.round((Number(existingSuperW?.balance || 0) + superCommission) * 100) / 100;
+              const updatedSuperW = await setUserWalletBalance(
+                supabaseAdmin,
+                superAgentId,
+                oc.currency,
+                newSuperBal,
+                existingSuperW,
+              );
 
-              let targetWallet: { id: string; balance: number } | null = superWallets?.[0] ?? null;
-              if (!targetWallet) {
-                const { data: createdW } = await supabaseAdmin
-                  .from("wallets")
-                  .insert({
-                    user_id: superAgentId,
-                    currency: oc.currency,
-                    balance: 0,
-                  })
-                  .select("id, balance")
-                  .single();
-                targetWallet = createdW;
-              }
+              await recordWalletTx(supabaseAdmin, {
+                userId: superAgentId,
+                walletId: updatedSuperW.id,
+                kind: "super_agent_commission",
+                amount: superCommission,
+                currency: oc.currency,
+                description: `Comisión de red ganada (${commPct}%) por transferencia ${newTransfer.reference} realizada por tu agente asignado`,
+              });
 
-              if (targetWallet) {
-                const newSuperBal =
-                  Math.round((Number(targetWallet.balance || 0) + superCommission) * 100) / 100;
-                await supabaseAdmin
-                  .from("wallets")
-                  .update({ balance: newSuperBal, updated_at: new Date().toISOString() })
-                  .eq("id", targetWallet.id);
-
-                await supabaseAdmin.from("wallet_transactions").insert({
-                  wallet_id: targetWallet.id,
-                  user_id: superAgentId,
-                  kind: "super_agent_commission",
-                  amount: superCommission,
-                  currency: oc.currency,
-                  description: `Comisión de red ganada (${commPct}%) por transferencia ${newTransfer.reference} realizada por tu agente asignado`,
-                });
-
-                await supabaseAdmin.from("transfer_events").insert({
-                  transfer_id: newTransfer.id,
-                  status: "processing",
-                  message: `Super Agente acreditado: +${superCommission} ${oc.currency} (${commPct}% comisión de red).`,
-                });
-              }
+              await supabaseAdmin.from("transfer_events").insert({
+                transfer_id: newTransfer.id,
+                status: "processing",
+                message: `Super Agente acreditado: +${superCommission} ${oc.currency} (${commPct}% comisión de red).`,
+              });
             }
           }
         }
@@ -730,18 +733,22 @@ export const agentCreateCashTransfer = createServerFn({ method: "POST" })
 
         // Si fue procesado por un agente con saldo deducido, reembolsar su saldo
         if (!isAdminData && agentWallet) {
-          const currentBal = Number(agentWallet.balance) || 0;
-          const refundBal = Math.round((currentBal + amountReceive) * 100) / 100;
-          await supabaseAdmin
-            .from("wallets")
-            .update({ balance: refundBal, updated_at: new Date().toISOString() })
-            .eq("id", agentWallet.id);
+          const freshW = await getUserWallet(supabaseAdmin, context.userId, agentWallet.currency);
+          const currentBal = Number(freshW?.balance ?? agentWallet.balance) || 0;
+          const refundBal = Math.round((currentBal + deductAmount) * 100) / 100;
+          const updatedW = await setUserWalletBalance(
+            supabaseAdmin,
+            context.userId,
+            agentWallet.currency,
+            refundBal,
+            freshW ?? agentWallet,
+          );
 
-          await supabaseAdmin.from("wallet_transactions").insert({
-            wallet_id: agentWallet.id,
-            user_id: context.userId,
+          await recordWalletTx(supabaseAdmin, {
+            userId: context.userId,
+            walletId: updatedW.id,
             kind: "agent_transfer_refund",
-            amount: amountReceive,
+            amount: deductAmount,
             currency: agentWallet.currency,
             description: `Reembolso por transferencia rechazada por Bazik (${newTransfer.reference})`,
           });
@@ -829,27 +836,44 @@ export const agentConfirmCashPayment = createServerFn({ method: "POST" })
     }
 
     // REGLA AGENTES: Verificar que el agente cuente con saldo en su Billetera de Envíos de Dinero
-    let agentWallet: { id: string; balance: number; currency: string } | null = null;
+    const { getUserWallet, setUserWalletBalance, recordWalletTx } = await import(
+      "@/lib/wallet-storage.server"
+    );
+    let agentWallet: Awaited<ReturnType<typeof getUserWallet>> = null;
+    const sendRequired = Number(t.total_send || t.amount_send);
+    const recvRequired = Number(t.amount_receive);
+    let deductRequired = sendRequired;
     if (!isAdminData) {
-      const { data: w } = await supabaseAdmin
-        .from("wallets")
-        .select("id, balance, currency")
-        .eq("user_id", context.userId)
-        .eq("currency", t.receive_currency)
-        .maybeSingle();
+      const sendW = await getUserWallet(supabaseAdmin, context.userId, t.send_currency);
+      const recvW =
+        t.receive_currency !== t.send_currency
+          ? await getUserWallet(supabaseAdmin, context.userId, t.receive_currency)
+          : null;
 
-      agentWallet = w;
+      if (sendW && sendW.balance >= sendRequired) {
+        agentWallet = sendW;
+        deductRequired = sendRequired;
+      } else if (recvW && recvW.balance >= recvRequired) {
+        agentWallet = recvW;
+        deductRequired = recvRequired;
+      } else if (sendW) {
+        agentWallet = sendW;
+        deductRequired = sendRequired;
+      } else if (recvW) {
+        agentWallet = recvW;
+        deductRequired = recvRequired;
+      }
+
       if (!agentWallet) {
         throw new Error(
-          "No tienes activa tu Billetera de Envíos de Dinero. Contacta a un administrador para recargar tu cuenta.",
+          `No tienes activa tu Billetera de Envíos de Dinero (${t.send_currency}). Contacta a un administrador para recargar tu cuenta.`,
         );
       }
 
       const currentBal = Number(agentWallet.balance) || 0;
-      const required = Number(t.amount_receive);
-      if (currentBal < required || currentBal <= 0) {
+      if (currentBal < deductRequired || currentBal <= 0) {
         throw new Error(
-          `Saldo insuficiente en tu Billetera de Envíos de Dinero (${currentBal.toLocaleString()} HTG). Para procesar esta entrega requieres ${required.toLocaleString()} HTG. Como agente, no puedes realizar transacciones sin saldo suficiente. Contacta a un administrador para recargar tu cuenta.`,
+          `Saldo insuficiente en tu Billetera de Envíos de Dinero (${currentBal.toLocaleString()} ${agentWallet.currency}). Para procesar esta entrega requieres ${deductRequired.toLocaleString()} ${agentWallet.currency}. Como agente, no puedes realizar transacciones sin saldo suficiente. Contacta a un administrador para recargar tu cuenta.`,
         );
       }
     }
@@ -865,21 +889,23 @@ export const agentConfirmCashPayment = createServerFn({ method: "POST" })
 
     if (updErr) throw new Error(updErr.message);
 
-    // Descontar saldo de la Billetera de Envíos de Dinero del agente
+    // Descontar saldo de la Billetera de Envíos de Dinero del agente (real o virtual)
     if (!isAdminData && agentWallet) {
       const currentBal = Number(agentWallet.balance) || 0;
-      const required = Number(t.amount_receive);
-      const nextBal = Math.round((currentBal - required) * 100) / 100;
-      await supabaseAdmin
-        .from("wallets")
-        .update({ balance: nextBal, updated_at: new Date().toISOString() })
-        .eq("id", agentWallet.id);
+      const nextBal = Math.round((currentBal - deductRequired) * 100) / 100;
+      agentWallet = await setUserWalletBalance(
+        supabaseAdmin,
+        context.userId,
+        agentWallet.currency,
+        nextBal,
+        agentWallet,
+      );
 
-      await supabaseAdmin.from("wallet_transactions").insert({
-        wallet_id: agentWallet.id,
-        user_id: context.userId,
+      await recordWalletTx(supabaseAdmin, {
+        userId: context.userId,
+        walletId: agentWallet.id,
         kind: "agent_transfer_out",
-        amount: -required,
+        amount: -deductRequired,
         currency: agentWallet.currency,
         description: `Cobro en ventanilla de ${t.reference} (${t.delivery_method.toUpperCase()} a ${t.recipient_phone})`,
       });
@@ -939,24 +965,22 @@ export const agentConfirmCashPayment = createServerFn({ method: "POST" })
         } else {
           // Reembolsar saldo al agente si Bazik rechazó la operación
           if (!isAdminData && agentWallet) {
-            const required = Number(t.amount_receive);
-            const { data: freshW } = await supabaseAdmin
-              .from("wallets")
-              .select("balance")
-              .eq("id", agentWallet.id)
-              .single();
-            const cur = Number(freshW?.balance) || 0;
-            const refundBal = Math.round((cur + required) * 100) / 100;
-            await supabaseAdmin
-              .from("wallets")
-              .update({ balance: refundBal, updated_at: new Date().toISOString() })
-              .eq("id", agentWallet.id);
+            const freshW = await getUserWallet(supabaseAdmin, context.userId, agentWallet.currency);
+            const cur = Number(freshW?.balance ?? agentWallet.balance) || 0;
+            const refundBal = Math.round((cur + deductRequired) * 100) / 100;
+            const updatedW = await setUserWalletBalance(
+              supabaseAdmin,
+              context.userId,
+              agentWallet.currency,
+              refundBal,
+              freshW ?? agentWallet,
+            );
 
-            await supabaseAdmin.from("wallet_transactions").insert({
-              wallet_id: agentWallet.id,
-              user_id: context.userId,
+            await recordWalletTx(supabaseAdmin, {
+              userId: context.userId,
+              walletId: updatedW.id,
               kind: "agent_transfer_refund",
-              amount: required,
+              amount: deductRequired,
               currency: agentWallet.currency,
               description: `Reembolso por entrega rechazada por Bazik (${t.reference})`,
             });
@@ -992,24 +1016,22 @@ export const agentConfirmCashPayment = createServerFn({ method: "POST" })
         console.error("Bazik error:", err);
         // En caso de excepción de red o conexión con Bazik, reembolsar al agente
         if (!isAdminData && agentWallet) {
-          const required = Number(t.amount_receive);
-          const { data: freshW } = await supabaseAdmin
-            .from("wallets")
-            .select("balance")
-            .eq("id", agentWallet.id)
-            .single();
-          const cur = Number(freshW?.balance) || 0;
-          const refundBal = Math.round((cur + required) * 100) / 100;
-          await supabaseAdmin
-            .from("wallets")
-            .update({ balance: refundBal, updated_at: new Date().toISOString() })
-            .eq("id", agentWallet.id);
+          const freshW = await getUserWallet(supabaseAdmin, context.userId, agentWallet.currency);
+          const cur = Number(freshW?.balance ?? agentWallet.balance) || 0;
+          const refundBal = Math.round((cur + deductRequired) * 100) / 100;
+          const updatedW = await setUserWalletBalance(
+            supabaseAdmin,
+            context.userId,
+            agentWallet.currency,
+            refundBal,
+            freshW ?? agentWallet,
+          );
 
-          await supabaseAdmin.from("wallet_transactions").insert({
-            wallet_id: agentWallet.id,
-            user_id: context.userId,
+          await recordWalletTx(supabaseAdmin, {
+            userId: context.userId,
+            walletId: updatedW.id,
             kind: "agent_transfer_refund",
-            amount: required,
+            amount: deductRequired,
             currency: agentWallet.currency,
             description: `Reembolso por fallo de conexión al procesar entrega (${t.reference})`,
           });

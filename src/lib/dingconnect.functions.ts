@@ -163,18 +163,15 @@ export const dingSendTopup = createServerFn({ method: "POST" })
           .eq("id", targetWallet.id);
       }
 
-      try {
-        await (supabaseAdmin.from("wallet_transactions") as any).insert({
-          wallet_id: targetWallet.id.startsWith("virt-") ? null : targetWallet.id,
-          user_id: context.userId,
-          kind: "agent_topup_out",
-          amount: -requiredAmount,
-          currency: targetWallet.currency,
-          description: `Recarga móvil ${data.operator ?? ""} a ${data.phone}`,
-        });
-      } catch (txErr) {
-        console.warn("[dingSendTopup] Non-fatal transaction log error:", txErr);
-      }
+      const { recordWalletTx } = await import("@/lib/wallet-storage.server");
+      await recordWalletTx(supabaseAdmin, {
+        userId: context.userId,
+        walletId: targetWallet.id,
+        kind: "agent_topup_out",
+        amount: -requiredAmount,
+        currency: targetWallet.currency,
+        description: `Recarga móvil ${data.operator ?? ""} a ${data.phone}`,
+      });
     }
 
     // Registrar registro de topup
@@ -405,9 +402,12 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
       }
     }
 
-    // BILLETERA DE RECARGAS DE AGENTE: Descuento directo de saldo operativo
+    // BILLETERA DE RECARGAS DE AGENTE: Descuento directo de saldo operativo (real o virtual)
     if (data.paymentMethod === "agent_wallet") {
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      const { getUserWallet, setUserWalletBalance, recordWalletTx } = await import(
+        "@/lib/wallet-storage.server"
+      );
 
       // Verificar que el usuario tenga rol de agente o admin
       const { data: roleRows } = await supabaseAdmin
@@ -420,7 +420,7 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
         throw new Error("Solo agentes autorizados pueden enviar recargas desde su Billetera de Recargas.");
       }
 
-      // Buscar Billetera de Recargas del país del agente o general
+      // Buscar Billetera de Recargas del país del agente o billetera general (real o virtual)
       let userCountryCurrency = "HTG";
       try {
         const { data: prof } = await supabaseAdmin
@@ -432,49 +432,71 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
         userCountryCurrency = getCurrencyFromPhone(prof?.phone, prof?.country);
       } catch {}
 
-      const countryRecargas = `${userCountryCurrency}_RECARGAS`;
-      let { data: topupWallet } = await supabaseAdmin
-        .from("wallets")
-        .select("*")
-        .eq("user_id", context.userId)
-        .eq("currency", countryRecargas)
-        .maybeSingle();
+      const payCur = (data.payCurrency || userCountryCurrency || "HTG").toUpperCase();
+      const topupCur = (data.topupCurrency || "HTG").toUpperCase();
+      const candidates = Array.from(
+        new Set([
+          `${userCountryCurrency}_RECARGAS`,
+          `${payCur}_RECARGAS`,
+          userCountryCurrency,
+          payCur,
+          ...(userCountryCurrency === "HTG" ? ["HTG_RECARGAS", "HTG"] : []),
+        ]),
+      );
 
-      if (!topupWallet) {
-        const { data: generalWallet } = await supabaseAdmin
-          .from("wallets")
-          .select("*")
-          .eq("user_id", context.userId)
-          .in("currency", ["HTG_RECARGAS", userCountryCurrency, "HTG"])
-          .maybeSingle();
-        topupWallet = generalWallet;
+      let topupWallet: Awaited<ReturnType<typeof getUserWallet>> = null;
+      let requiredAmount = Number(data.payAmount || data.topupAmount);
+
+      for (const cand of candidates) {
+        const w = await getUserWallet(supabaseAdmin, context.userId, cand);
+        if (!w) continue;
+        const baseCur = w.currency.replace("_RECARGAS", "");
+        const needed =
+          baseCur === payCur
+            ? Number(data.payAmount || data.topupAmount)
+            : baseCur === topupCur
+              ? Number(data.topupAmount)
+              : Number(data.payAmount || data.topupAmount);
+
+        if (w.balance >= needed && w.balance > 0) {
+          topupWallet = w;
+          requiredAmount = needed;
+          break;
+        }
+        if (!topupWallet || w.balance > topupWallet.balance) {
+          topupWallet = w;
+          requiredAmount = needed;
+        }
       }
 
       if (!topupWallet) {
         throw new Error(
-          "No tienes una Billetera de Recargas configurada. Sin saldo operativo no puedes enviar recargas. Contacta a un administrador para recargar tu cuenta.",
+          `No tienes una Billetera de Recargas (${userCountryCurrency}) configurada. Sin saldo operativo no puedes enviar recargas. Contacta a un administrador para recargar tu cuenta.`,
         );
       }
 
       const currentBal = Number(topupWallet.balance) || 0;
-      const requiredAmount = data.topupAmount; // Monto HTG a enviar a Haití
+      const walletDisplayCur = topupWallet.currency.replace("_RECARGAS", "");
 
       if (currentBal < requiredAmount || currentBal <= 0) {
         throw new Error(
-          `Saldo insuficiente en tu Billetera de Recargas. Tu saldo actual es de ${currentBal.toLocaleString()} HTG y esta recarga requiere ${requiredAmount.toLocaleString()} HTG. Como agente, no puedes realizar transacciones sin saldo suficiente. Contacta a un administrador para recargar tu cuenta.`,
+          `Saldo insuficiente en tu Billetera de Recargas. Tu saldo actual es de ${currentBal.toLocaleString()} ${walletDisplayCur} y esta recarga requiere ${requiredAmount.toLocaleString()} ${walletDisplayCur}. Como agente, no puedes realizar transacciones sin saldo suficiente. Contacta a un administrador para recargar tu cuenta.`,
         );
       }
 
-      // Descontar saldo de la billetera de recargas
+      // Descontar saldo de la billetera de recargas (real o virtual)
       const nextBal = Math.round((currentBal - requiredAmount) * 100) / 100;
-      await supabaseAdmin
-        .from("wallets")
-        .update({ balance: nextBal, updated_at: new Date().toISOString() })
-        .eq("id", topupWallet.id);
+      topupWallet = await setUserWalletBalance(
+        supabaseAdmin,
+        context.userId,
+        topupWallet.currency,
+        nextBal,
+        topupWallet,
+      );
 
-      await supabaseAdmin.from("wallet_transactions").insert({
-        wallet_id: topupWallet.id,
-        user_id: context.userId,
+      await recordWalletTx(supabaseAdmin, {
+        userId: context.userId,
+        walletId: topupWallet.id,
         kind: "agent_topup_out",
         amount: -requiredAmount,
         currency: topupWallet.currency,
@@ -505,14 +527,17 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
         };
       } catch (err: any) {
         // Revertir y reembolsar a la Billetera de Recargas si falla DingConnect
-        await supabaseAdmin
-          .from("wallets")
-          .update({ balance: currentBal, updated_at: new Date().toISOString() })
-          .eq("id", topupWallet.id);
+        const refundedW = await setUserWalletBalance(
+          supabaseAdmin,
+          context.userId,
+          topupWallet.currency,
+          currentBal,
+          topupWallet,
+        );
 
-        await supabaseAdmin.from("wallet_transactions").insert({
-          wallet_id: topupWallet.id,
-          user_id: context.userId,
+        await recordWalletTx(supabaseAdmin, {
+          userId: context.userId,
+          walletId: refundedW.id,
           kind: "agent_topup_refund",
           amount: requiredAmount,
           currency: topupWallet.currency,

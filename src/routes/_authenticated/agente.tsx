@@ -1,7 +1,7 @@
 import { createFileRoute, Link, redirect } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
 import { toast } from "sonner";
 import {
   ArrowLeft,
@@ -290,6 +290,7 @@ function Agente() {
 
   // Formulario de nueva transacción en efectivo (ventanilla)
   const [originCountry, setOriginCountry] = useState("DO");
+  const [hasSetAgentOrigin, setHasSetAgentOrigin] = useState(false);
   const [destinationCountry] = useState("HT");
   const [recipientName, setRecipientName] = useState("");
   const [recipientPhone, setRecipientPhone] = useState("");
@@ -301,6 +302,15 @@ function Agente() {
 
   // Cotización en tiempo real para la ventanilla en efectivo
   const origins = useMemo(() => (countries ?? []).filter((c) => c.is_origin), [countries]);
+
+  useEffect(() => {
+    if (hasSetAgentOrigin || origins.length === 0) return;
+    if (countryInfo.code && origins.some((c) => c.code === countryInfo.code)) {
+      setOriginCountry(countryInfo.code);
+      setHasSetAgentOrigin(true);
+    }
+  }, [origins, countryInfo.code, hasSetAgentOrigin]);
+
   const activeOrigin = useMemo(
     () => origins.find((c) => c.code === originCountry) ?? origins[0],
     [origins, originCountry],
@@ -321,6 +331,8 @@ function Agente() {
 
   const parsedAmount = Number(amountSend) || 0;
   const q = quote(parsedAmount, effectiveCfg);
+  const requiredTransferAmount = activeTransfersCurrency === sendCur ? q.total : q.receives;
+  const requiredTransferCurrency = activeTransfersCurrency === sendCur ? sendCur : recvCur;
 
   // Cada agente consulta de forma independiente sus transacciones y pendientes en efectivo
   const { data: transfers, isLoading } = useQuery({
@@ -408,9 +420,9 @@ function Agente() {
       }
     }
 
-    if (!isAdmin && (transfersBalance <= 0 || q.receives > transfersBalance)) {
+    if (!isAdmin && (transfersBalance <= 0 || requiredTransferAmount > transfersBalance)) {
       toast.error(
-        `Saldo insuficiente en tu Billetera de Envíos de Dinero. Tu saldo actual es de ${transfersBalance.toLocaleString()} HTG y esta operación requiere ${q.receives.toLocaleString()} HTG. Sin saldo no puedes realizar envíos.`,
+        `Saldo insuficiente en tu Billetera de Envíos de Dinero. Tu saldo actual es de ${transfersBalance.toLocaleString()} ${activeTransfersCurrency} y esta operación requiere ${requiredTransferAmount.toLocaleString()} ${requiredTransferCurrency}. Sin saldo no puedes realizar envíos.`,
       );
       return;
     }
@@ -439,6 +451,7 @@ function Agente() {
         setNote("");
         qc.invalidateQueries({ queryKey: ["agent-transfers"] });
         qc.invalidateQueries({ queryKey: ["wallets"] });
+        qc.invalidateQueries({ queryKey: ["agent-wallet-txs"] });
       }
     } catch (err) {
       toast.error(
@@ -467,6 +480,7 @@ function Agente() {
         setOpenClaimModal(false);
         qc.invalidateQueries({ queryKey: ["agent-transfers"] });
         qc.invalidateQueries({ queryKey: ["wallets"] });
+        qc.invalidateQueries({ queryKey: ["agent-wallet-txs"] });
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "No se pudo cobrar la referencia");
@@ -491,7 +505,7 @@ function Agente() {
       return;
     }
 
-    if (topupsBalance < numAmount || topupsBalance <= 0) {
+    if (!isAdmin && (topupsBalance < numAmount || topupsBalance <= 0)) {
       toast.error(
         `Saldo insuficiente en tu Billetera de Recargas. Tu saldo actual es de ${topupsBalance.toLocaleString()} ${agentCurrency} y esta recarga requiere ${numAmount.toLocaleString()} ${agentCurrency}. Sin saldo no puedes realizar envíos.`,
       );
@@ -1158,7 +1172,8 @@ function Agente() {
                   {agentWalletTxs.map((tx: any) => {
                     const isPositive = Number(tx.amount) > 0;
                     const isTopup =
-                      tx.currency === "HTG_RECARGAS" || String(tx.kind).includes("topup");
+                      String(tx.currency || "").endsWith("_RECARGAS") ||
+                      String(tx.kind).includes("topup");
                     return (
                       <div
                         key={tx.id}
@@ -1301,14 +1316,16 @@ function Agente() {
                               {(() => {
                                 const agCur = ag.currency || getCurrencyFromPhone(ag.phone, ag.country);
                                 return (
-                                  <span className="font-semibold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
-                                    Saldo Envíos: {ag.balanceHTG.toLocaleString()} {agCur}
-                                  </span>
+                                  <>
+                                    <span className="font-semibold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
+                                      Saldo Envíos: {ag.balanceHTG.toLocaleString()} {agCur}
+                                    </span>
+                                    <span className="font-semibold text-cyan-800 bg-cyan-50 px-2 py-0.5 rounded-md border border-cyan-200">
+                                      Saldo Recargas: {ag.balanceTopupsHTG.toLocaleString()} {agCur}
+                                    </span>
+                                  </>
                                 );
                               })()}
-                              <span className="font-semibold text-cyan-800 bg-cyan-50 px-2 py-0.5 rounded-md border border-cyan-200">
-                                Saldo Recargas: {ag.balanceTopupsHTG.toLocaleString()} HTG
-                              </span>
                             </div>
                           </div>
                         </div>
@@ -1599,16 +1616,16 @@ function Agente() {
                   Billetera de Envíos de Dinero
                 </span>
                 <span className="font-mono font-black text-emerald-950 text-base bg-white border-2 border-emerald-400 px-3 py-1 rounded-xl shadow-2xs">
-                  {transfersBalance.toLocaleString()} HTG
+                  {transfersBalance.toLocaleString()} {activeTransfersCurrency}
                 </span>
               </div>
-              {parsedAmount > 0 && q.receives > transfersBalance ? (
+              {!isAdmin && parsedAmount > 0 && requiredTransferAmount > transfersBalance ? (
                 <p className="text-rose-900 bg-rose-50 border-2 border-rose-300 p-2.5 rounded-xl font-bold flex items-center gap-2 text-xs">
-                  ⚠️ Saldo insuficiente: Tienes {transfersBalance.toLocaleString()} HTG y esta operación requiere {q.receives.toLocaleString()} HTG. Sin saldo operativo no puedes realizar el envío.
+                  ⚠️ Saldo insuficiente: Tienes {transfersBalance.toLocaleString()} {activeTransfersCurrency} y esta operación requiere {requiredTransferAmount.toLocaleString()} {requiredTransferCurrency}. Sin saldo operativo no puedes realizar el envío.
                 </p>
               ) : (
                 <p className="text-emerald-950 font-bold leading-relaxed">
-                  El monto a entregar ({parsedAmount > 0 ? `${q.receives.toLocaleString()} HTG` : "en HTG"}) se descontará de tu Billetera de Envíos de Dinero.
+                  El monto ({parsedAmount > 0 ? `${requiredTransferAmount.toLocaleString()} ${requiredTransferCurrency}` : `en ${activeTransfersCurrency}`}) se descontará de tu Billetera de Envíos de Dinero.
                 </p>
               )}
             </div>
@@ -1643,14 +1660,16 @@ function Agente() {
                 disabled={
                   isSubmittingCash ||
                   parsedAmount <= 0 ||
-                  (!isAdmin && (transfersBalance <= 0 || (parsedAmount > 0 && q.receives > transfersBalance)))
+                  (!isAdmin &&
+                    (transfersBalance <= 0 ||
+                      (parsedAmount > 0 && requiredTransferAmount > transfersBalance)))
                 }
                 className="gap-2 bg-emerald-700 hover:bg-emerald-800 text-white font-extrabold rounded-xl py-2.5 shadow-md"
               >
                 <Banknote className="size-4" />
                 {isSubmittingCash
                   ? "Registrando..."
-                  : !isAdmin && parsedAmount > 0 && q.receives > transfersBalance
+                  : !isAdmin && parsedAmount > 0 && requiredTransferAmount > transfersBalance
                     ? "Saldo insuficiente para enviar"
                     : "Cobrar en Efectivo y Procesar"}
               </Button>
@@ -1787,9 +1806,11 @@ function Agente() {
             <div className="space-y-1.5">
               <div className="flex justify-between items-center">
                 <Label htmlFor="topupAmount" className="text-xs font-bold text-slate-800">
-                  Monto a Recargar (HTG)
+                  Monto a Recargar ({agentCurrency})
                 </Label>
-                <span className="text-[11px] font-semibold text-slate-500">Moneda: HTG</span>
+                <span className="text-[11px] font-semibold text-slate-500">
+                  Moneda: {agentCurrency}
+                </span>
               </div>
               <Input
                 id="topupAmount"
@@ -1798,8 +1819,8 @@ function Agente() {
                 value={topupAmount}
                 onChange={(e) => setTopupAmount(e.target.value)}
                 required
-                min={50}
-                max={5000}
+                min={1}
+                max={50000}
                 className="font-mono text-base font-black bg-slate-50 border-slate-300 focus:bg-white text-slate-900 rounded-xl"
               />
               <div className="flex gap-1.5 pt-1">
@@ -1860,14 +1881,14 @@ function Agente() {
                   isSubmittingTopup ||
                   !topupPhone.trim() ||
                   Number(topupAmount) <= 0 ||
-                  topupsBalance < Number(topupAmount)
+                  (!isAdmin && topupsBalance < Number(topupAmount))
                 }
                 className="gap-2 bg-cyan-600 hover:bg-cyan-700 text-white font-extrabold text-sm shadow-md rounded-xl py-2.5"
               >
                 <Smartphone className="size-4" />
                 {isSubmittingTopup
                   ? "Enviando recarga..."
-                  : topupsBalance < Number(topupAmount)
+                  : !isAdmin && topupsBalance < Number(topupAmount)
                     ? "Saldo insuficiente"
                     : "Enviar Recarga Inmediata"}
               </Button>

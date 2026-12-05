@@ -101,6 +101,7 @@ function Recargas() {
   const [phone, setPhone] = useState("");
   const [amount, setAmount] = useState("");
   const [payOrigin, setPayOrigin] = useState("MX");
+  const [hasSetUserOrigin, setHasSetUserOrigin] = useState(false);
   const [payMethod, setPayMethod] = useState(isAdmin ? "direct" : "card");
   const [payCurrency, setPayCurrency] = useState("");
   const [pendingResult, setPendingResult] = useState<
@@ -129,6 +130,15 @@ function Recargas() {
   const agentCurrency = userCountryInfo.currency;
 
   const payOrigins = (countries ?? []).filter((c) => c.is_origin);
+
+  useEffect(() => {
+    if (hasSetUserOrigin || payOrigins.length === 0) return;
+    if (userCountryInfo.code && payOrigins.some((c) => c.code === userCountryInfo.code)) {
+      setPayOrigin(userCountryInfo.code);
+      setHasSetUserOrigin(true);
+    }
+  }, [payOrigins, userCountryInfo.code, hasSetUserOrigin]);
+
   const topupWallet = useMemo(() => {
     const countryRecargas = `${agentCurrency}_RECARGAS`;
     return (
@@ -141,6 +151,8 @@ function Recargas() {
     );
   }, [wallets, agentCurrency, userCountryInfo.code]);
   const topupBalance = Number(topupWallet?.balance) || 0;
+  const topupWalletCurrency =
+    topupWallet?.currency?.replace(/_RECARGAS$/, "") || agentCurrency;
 
   const payMethods = useMemo(() => {
     const gatewayMethods = paymentMethods(payOrigin).filter((m) => m.value !== "cash_agent");
@@ -362,6 +374,14 @@ function Recargas() {
         : null;
   const receivedCurrency = operatorCurrency || destinationCurrency || "HTG";
   const missingRate = Boolean(hasAmount && !sameCurrency && operatorCurrency && !topupRate);
+  const requiredTopupBalance =
+    topupWalletCurrency === payCurrency
+      ? amountValue
+      : topupWalletCurrency === receivedCurrency && receivedAmount != null
+        ? receivedAmount
+        : amountValue;
+  const insufficientTopupBalance =
+    hasAmount && (topupBalance <= 0 || topupBalance < requiredTopupBalance);
 
   // Rangos del proveedor ajustados a la moneda que recibe el destinatario (HTG para Haití)
   const isHaitiTarget = country === "HT";
@@ -413,10 +433,10 @@ function Recargas() {
 
       if (
         payMethod === "agent_wallet" &&
-        (topupBalance <= 0 || (receivedAmount != null && topupBalance < receivedAmount))
+        (topupBalance <= 0 || topupBalance < requiredTopupBalance)
       ) {
         throw new Error(
-          `Saldo insuficiente en tu Billetera de Recargas (${topupBalance.toLocaleString()} HTG). Requieres ${receivedAmount?.toLocaleString()} HTG. Como agente, no puedes realizar transacciones sin saldo suficiente. Contacta a un administrador para recargar tu cuenta.`,
+          `Saldo insuficiente en tu Billetera de Recargas (${topupBalance.toLocaleString()} ${topupWalletCurrency}). Requieres ${requiredTopupBalance.toLocaleString()} ${topupWalletCurrency}. Como agente, no puedes realizar transacciones sin saldo suficiente. Contacta a un administrador para recargar tu cuenta.`,
         );
       }
 
@@ -451,6 +471,7 @@ function Recargas() {
         refreshWallet();
         void qc.invalidateQueries({ queryKey: ["wallets"] });
         void qc.invalidateQueries({ queryKey: ["topups"] });
+        void qc.invalidateQueries({ queryKey: ["agent-wallet-txs"] });
         return;
       }
 
@@ -737,16 +758,16 @@ function Recargas() {
                     <Smartphone className="size-4 shrink-0 text-cyan-700" /> Billetera de Recargas
                   </span>
                   <span className="font-black text-xs sm:text-sm text-cyan-950 bg-white px-2.5 py-1 rounded-xl border border-cyan-200 shadow-2xs shrink-0 font-mono">
-                    {topupBalance.toLocaleString()} HTG
+                    {topupBalance.toLocaleString()} {topupWalletCurrency}
                   </span>
                 </div>
-                {receivedAmount != null && receivedAmount > topupBalance ? (
+                {insufficientTopupBalance ? (
                   <p className="text-rose-800 font-bold bg-rose-100/90 p-2.5 rounded-xl border border-rose-300 break-words">
-                    ⚠️ Saldo insuficiente: Tienes {topupBalance.toLocaleString()} HTG y esta recarga requiere {receivedAmount.toLocaleString()} HTG. Sin saldo operativo no puedes enviar recargas.
+                    ⚠️ Saldo insuficiente: Tienes {topupBalance.toLocaleString()} {topupWalletCurrency} y esta recarga requiere {requiredTopupBalance.toLocaleString()} {topupWalletCurrency}. Sin saldo operativo no puedes enviar recargas.
                   </p>
                 ) : (
                   <p className="text-cyan-800 font-semibold break-words">
-                    Esta recarga se descontará directamente de tu Billetera de Recargas.
+                    Esta recarga se descontará directamente de tu Billetera de Recargas ({topupWalletCurrency}).
                   </p>
                 )}
               </div>
@@ -761,7 +782,7 @@ function Recargas() {
                 (!isAdmin && profile?.kyc_status !== "approved") ||
                 missingRate ||
                 !providerAmountValid ||
-                (isAgent && (topupBalance <= 0 || (receivedAmount != null && topupBalance < receivedAmount)))
+                (isAgent && (topupBalance <= 0 || insufficientTopupBalance))
               }
               onClick={() => sendMut.mutate()}
             >
@@ -774,9 +795,9 @@ function Recargas() {
                     : payMethod === "direct"
                       ? "⚡ Enviar recarga directa (Admin)"
                       : payMethod === "agent_wallet"
-                        ? receivedAmount != null && topupBalance < receivedAmount
+                        ? insufficientTopupBalance
                           ? "Saldo insuficiente en Billetera de Recargas"
-                          : `⚡ Enviar recarga con saldo (${receivedAmount?.toLocaleString() ?? amount} ${agentCurrency})`
+                          : `⚡ Enviar recarga con saldo (${hasAmount ? requiredTopupBalance.toLocaleString() : amount || "0"} ${topupWalletCurrency})`
                         : payMethod === "oxxo"
                           ? t("topup.generate_oxxo")
                           : payMethod === "spei"

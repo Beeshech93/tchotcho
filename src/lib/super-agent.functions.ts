@@ -143,10 +143,11 @@ export const getMySubordinateAgents = createServerFn({ method: "GET" })
 
     const agentIds = rawList.map((a) => a.id);
 
-    // 2. Consultar perfiles, billeteras y transferencias de estos agentes
-    const [{ data: profiles }, { data: wallets }, { data: transfers }] = await Promise.all([
+    // 2. Consultar perfiles, billeteras (reales + virtuales) y transferencias de estos agentes
+    const { fetchAllMergedWallets } = await import("@/lib/wallet-storage.server");
+    const [{ data: profiles }, mergedWallets, { data: transfers }] = await Promise.all([
       supabaseAdmin.from("profiles").select("*").in("id", agentIds),
-      supabaseAdmin.from("wallets").select("user_id, currency, balance").in("user_id", agentIds),
+      fetchAllMergedWallets(supabaseAdmin, agentIds),
       supabaseAdmin
         .from("transfers")
         .select("id, agent_id, amount_send, send_currency, amount_receive, receive_currency, status, agent_commission_send")
@@ -154,7 +155,7 @@ export const getMySubordinateAgents = createServerFn({ method: "GET" })
     ]);
 
     const profMap = new Map((profiles ?? []).map((p) => [p.id, p]));
-    const walletList = wallets ?? [];
+    const walletList = mergedWallets ?? [];
     const transferList = transfers ?? [];
 
     let totalVolumeHTG = 0;
@@ -1102,11 +1103,12 @@ export const superAgentTransferBalanceToSubordinate = createServerFn({ method: "
 
     const { getCurrencyFromPhone } = await import("@/lib/phone");
     const subTargetCurrency = getCurrencyFromPhone(subProfile?.phone, subProfile?.country);
-    const targetCurrency = input.walletType === "topups" ? "HTG_RECARGAS" : subTargetCurrency;
+    const targetCurrency =
+      input.walletType === "topups" ? `${subTargetCurrency}_RECARGAS` : subTargetCurrency;
     const walletLabel =
       input.walletType === "topups"
-        ? "Billetera de Recargas Telefónicas"
-        : `Billetera de Envíos de Dinero (${targetCurrency})`;
+        ? `Billetera de Recargas Telefónicas (${subTargetCurrency})`
+        : `Billetera de Envíos de Dinero (${subTargetCurrency})`;
 
     const { data: superProfile } = await supabaseAdmin
       .from("profiles")
@@ -1115,75 +1117,44 @@ export const superAgentTransferBalanceToSubordinate = createServerFn({ method: "
       .maybeSingle();
     const superAgentName = superProfile?.full_name || superProfile?.phone || "Super Agente";
 
+    const { getUserWallet, setUserWalletBalance, recordWalletTx } = await import(
+      "@/lib/wallet-storage.server"
+    );
+
     // 4. VERIFICAR SALDO DEL SUPER AGENTE:
-    // "si no tienen saldo tambien no pueden recargar sus agentes"
-    let superWallet: { id: string; balance: number; currency: string } | null = null;
+    let superWallet: Awaited<ReturnType<typeof getUserWallet>> = null;
     let currentSuperBal = 0;
 
     if (!isAdmin) {
-      const { data: sw } = await supabaseAdmin
-        .from("wallets")
-        .select("id, balance, currency")
-        .eq("user_id", context.userId)
-        .eq("currency", targetCurrency)
-        .maybeSingle();
-
-      superWallet = sw;
+      superWallet = await getUserWallet(supabaseAdmin, context.userId, targetCurrency);
       currentSuperBal = Number(superWallet?.balance) || 0;
 
       if (!superWallet || currentSuperBal < input.amount || currentSuperBal <= 0) {
         throw new Error(
-          `Saldo insuficiente en tu ${walletLabel}. Tu saldo actual es de ${currentSuperBal.toLocaleString()} HTG y requieres ${input.amount.toLocaleString()} HTG para recargar a tu agente. Como Super Agente, no puedes recargar a tus agentes sin saldo suficiente. Contacta a un administrador para recargar tu cuenta.`,
+          `Saldo insuficiente en tu ${walletLabel}. Tu saldo actual es de ${currentSuperBal.toLocaleString()} ${subTargetCurrency} y requieres ${input.amount.toLocaleString()} ${subTargetCurrency} para recargar a tu agente. Como Super Agente, no puedes recargar a tus agentes sin saldo suficiente. Contacta a un administrador para recargar tu cuenta.`,
         );
       }
     }
 
-    // 5. Obtener o crear la billetera del agente subordinado
-    const { data: existingSubWallet } = await supabaseAdmin
-      .from("wallets")
-      .select("id, balance, currency")
-      .eq("user_id", input.targetUserId)
-      .eq("currency", targetCurrency)
-      .maybeSingle();
-
-    let subWallet = existingSubWallet;
-    if (!subWallet) {
-      const { data: createdSub, error: createSubErr } = await supabaseAdmin
-        .from("wallets")
-        .insert({
-          user_id: input.targetUserId,
-          currency: targetCurrency,
-          balance: 0,
-          status: "active",
-        })
-        .select("id, balance, currency")
-        .single();
-
-      if (createSubErr || !createdSub) {
-        throw new Error("No se pudo inicializar la billetera del agente subordinado.");
-      }
-      subWallet = createdSub;
-    }
-
-    const now = new Date().toISOString();
+    // 5. Obtener saldo actual del agente subordinado (real o virtual)
+    const subWallet = await getUserWallet(supabaseAdmin, input.targetUserId, targetCurrency);
+    const currentSubBal = Number(subWallet?.balance) || 0;
+    const newSubBal = Math.round((currentSubBal + input.amount) * 100) / 100;
 
     // 6. DESCONTAR SALDO DEL SUPER AGENTE:
-    // "diminua en su saldo"
     let newSuperBal = currentSuperBal;
     if (!isAdmin && superWallet) {
       newSuperBal = Math.round((currentSuperBal - input.amount) * 100) / 100;
-      const { error: superUpdErr } = await supabaseAdmin
-        .from("wallets")
-        .update({ balance: newSuperBal, updated_at: now })
-        .eq("id", superWallet.id);
+      const updatedSuper = await setUserWalletBalance(
+        supabaseAdmin,
+        context.userId,
+        targetCurrency,
+        newSuperBal,
+      );
 
-      if (superUpdErr) {
-        throw new Error("Error al descontar saldo de tu billetera: " + superUpdErr.message);
-      }
-
-      await supabaseAdmin.from("wallet_transactions").insert({
-        wallet_id: superWallet.id,
-        user_id: context.userId,
+      await recordWalletTx(supabaseAdmin, {
+        userId: context.userId,
+        walletId: updatedSuper.id,
         kind: "super_agent_transfer_to_subordinate",
         amount: -input.amount,
         currency: targetCurrency,
@@ -1192,46 +1163,42 @@ export const superAgentTransferBalanceToSubordinate = createServerFn({ method: "
     }
 
     // 7. ACREDITAR SALDO AL AGENTE SUBORDINADO:
-    const currentSubBal = Number(subWallet.balance) || 0;
-    const newSubBal = Math.round((currentSubBal + input.amount) * 100) / 100;
-
-    const { error: subUpdErr } = await supabaseAdmin
-      .from("wallets")
-      .update({ balance: newSubBal, updated_at: now })
-      .eq("id", subWallet.id);
-
-    if (subUpdErr) {
-      // Revertir descuento al Super Agente si falló la acreditación
+    let updatedSubWallet: { id: string; balance: number; isVirtual: boolean };
+    try {
+      updatedSubWallet = await setUserWalletBalance(
+        supabaseAdmin,
+        input.targetUserId,
+        targetCurrency,
+        newSubBal,
+      );
+    } catch (subUpdErr: any) {
       if (!isAdmin && superWallet) {
-        await supabaseAdmin
-          .from("wallets")
-          .update({ balance: currentSuperBal, updated_at: new Date().toISOString() })
-          .eq("id", superWallet.id);
+        await setUserWalletBalance(supabaseAdmin, context.userId, targetCurrency, currentSuperBal);
       }
-      throw new Error("Error al acreditar saldo al agente: " + subUpdErr.message);
+      throw new Error("Error al acreditar saldo al agente: " + (subUpdErr?.message || String(subUpdErr)));
     }
 
-    await supabaseAdmin.from("wallet_transactions").insert({
-      wallet_id: subWallet.id,
-      user_id: input.targetUserId,
-      kind: "subordinate_received_from_super",
+    await recordWalletTx(supabaseAdmin, {
+      userId: input.targetUserId,
+      walletId: updatedSubWallet.id,
+      kind: isAdmin ? "admin_deposit" : "subordinate_received_from_super",
       amount: input.amount,
       currency: targetCurrency,
-      description: `Saldo operativo recibido de Super Agente ${superAgentName} (${walletLabel})${input.note ? ` - Nota: ${input.note}` : ""}`,
+      description: `Saldo operativo recibido de ${isAdmin ? "Admin" : "Super Agente"} ${superAgentName} (${walletLabel})${input.note ? ` - Nota: ${input.note}` : ""}`,
     });
 
     // 8. Notificar al agente subordinado
     try {
       await supabaseAdmin.from("notifications").insert({
         user_id: input.targetUserId,
-        title: `Saldo recibido: +${input.amount.toLocaleString()} HTG`,
-        body: `Tu Super Agente ${superAgentName} te ha recargado ${input.amount.toLocaleString()} HTG en tu ${walletLabel}. Saldo actual: ${newSubBal.toLocaleString()} HTG.`,
+        title: `Saldo recibido: +${input.amount.toLocaleString()} ${subTargetCurrency}`,
+        body: `Se han acreditado ${input.amount.toLocaleString()} ${subTargetCurrency} en tu ${walletLabel}. Saldo actual: ${newSubBal.toLocaleString()} ${subTargetCurrency}.`,
       });
     } catch {}
 
     return {
       ok: true,
-      message: `¡Recarga de ${input.amount.toLocaleString()} HTG completada con éxito para ${subAgentName}!`,
+      message: `¡Recarga de ${input.amount.toLocaleString()} ${subTargetCurrency} completada con éxito para ${subAgentName}!`,
       subAgentNewBalance: newSubBal,
       superAgentNewBalance: isAdmin ? undefined : newSuperBal,
     };

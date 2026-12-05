@@ -86,6 +86,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
   head: () => ({
     meta: [
       { charSet: "utf-8" },
+      { name: "google", content: "notranslate" },
       { name: "viewport", content: "width=device-width, initial-scale=1, viewport-fit=cover" },
       { name: "theme-color", content: "#f4f7f5" },
       { name: "mobile-web-app-capable", content: "yes" },
@@ -135,6 +136,26 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       { rel: "manifest", href: "/manifest.webmanifest" },
     ],
     scripts: [
+      {
+        children: `(function() {
+  if (typeof Node === "function" && Node.prototype) {
+    var origRemoveChild = Node.prototype.removeChild;
+    Node.prototype.removeChild = function(child) {
+      if (child && child.parentNode !== this) {
+        return child;
+      }
+      return origRemoveChild.apply(this, arguments);
+    };
+    var origInsertBefore = Node.prototype.insertBefore;
+    Node.prototype.insertBefore = function(newNode, referenceNode) {
+      if (referenceNode && referenceNode.parentNode !== this) {
+        return newNode;
+      }
+      return origInsertBefore.apply(this, arguments);
+    };
+  }
+})();`,
+      },
       {
         children: `!function(f,b,e,v,n,t,s)
 {if(f.fbq)return;n=f.fbq=function(){n.callMethod?
@@ -201,7 +222,7 @@ function RootShell({ children }: { children: ReactNode }) {
         : "en";
 
   return (
-    <html lang={htmlLang}>
+    <html lang={htmlLang} translate="no" className="notranslate">
       <head>
         <HeadContent />
       </head>

@@ -610,10 +610,19 @@ export const getAdminUsersList = createServerFn({ method: "GET" })
     }
 
     try {
-      const { data } = await supabaseAdmin.from("wallets").select("user_id, currency, balance");
-      if (data) wRows = data;
+      const { fetchAllMergedWallets } = await import("@/lib/wallet-storage.server");
+      const merged = await fetchAllMergedWallets(supabaseAdmin);
+      wRows = merged.map((w) => ({
+        user_id: w.user_id,
+        currency: w.currency,
+        balance: w.balance,
+      }));
     } catch (e) {
-      console.warn("[getAdminUsersList] wallets fetch failed:", e);
+      console.warn("[getAdminUsersList] merged wallets fetch failed:", e);
+      try {
+        const { data } = await supabaseAdmin.from("wallets").select("user_id, currency, balance");
+        if (data) wRows = data;
+      } catch {}
     }
 
     let superAgentIds = new Set<string>();
