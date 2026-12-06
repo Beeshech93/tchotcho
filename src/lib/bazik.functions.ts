@@ -83,10 +83,16 @@ export const bazikSaveCredentials = createServerFn({ method: "POST" })
   .validator((input: BazikCredentialsInput) => parseBazikCredentialsInput(input))
   .handler(async ({ data, context }) => {
     await requireAdmin(context);
-    const { saveStoredCred } = await import("@/lib/bazik.server");
+    const { saveStoredCred, clearBazikTokenCache } = await import("@/lib/bazik.server");
     for (const [name, value] of Object.entries(data)) {
       if (value === undefined) continue;
       await saveStoredCred(name, value.trim(), context.userId, context.supabase);
+    }
+    clearBazikTokenCache();
+    try {
+      await saveStoredCred("BAZIK_CACHED_TOKEN", "", context.userId, context.supabase);
+    } catch {
+      // ignore
     }
     return { ok: true };
   });

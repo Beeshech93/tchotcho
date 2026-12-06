@@ -27,6 +27,7 @@ export const BAZIK_CRED_NAMES = [
   "BAZIK_ENVIRONMENT",
   "BAZIK_LAST_SYNCED_BALANCE",
   "BAZIK_LAST_SYNCED_AT",
+  "BAZIK_CACHED_TOKEN",
 ] as const;
 
 export type BazikCredName = (typeof BAZIK_CRED_NAMES)[number];
@@ -150,9 +151,36 @@ export async function bazikWebhookSecret(): Promise<string | undefined> {
 export type BazikAuthResult =
   { ok: true; token: string; expiresAt?: number } | { ok: false; error: string };
 
-// El JWT se cachea en memoria del proceso (no persiste entre despliegues/cold starts,
-// lo cual es aceptable dado que un nuevo token se pide automáticamente si falta o expiró).
+// El JWT se cachea en memoria y también se persiste en integration_credentials
+// (BAZIK_CACHED_TOKEN) porque el token de Bazik dura 24h y así evita fallos
+// por cold-starts o caídas temporales del endpoint /token de Bazik.
 let cachedToken: { token: string; expiresAt: number; userId: string } | null = null;
+
+export function clearBazikTokenCache() {
+  cachedToken = null;
+}
+
+function readPersistedToken(
+  stored: Record<string, string>,
+  userId: string,
+): { token: string; expiresAt: number; userId: string } | null {
+  const raw = stored["BAZIK_CACHED_TOKEN"];
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { token?: string; expiresAt?: number; userId?: string };
+    if (
+      parsed?.token &&
+      typeof parsed.expiresAt === "number" &&
+      parsed.userId === userId &&
+      parsed.expiresAt > Date.now() + 60_000
+    ) {
+      return { token: parsed.token, expiresAt: parsed.expiresAt, userId: parsed.userId };
+    }
+  } catch {
+    // ignore corrupted cache
+  }
+  return null;
+}
 
 // Forma real confirmada de la respuesta de POST /token:
 // { access_token, token_type: "bearer", expires_in (segundos), user_id }
@@ -197,45 +225,97 @@ export async function bazikAuthenticate(forceRefresh = false, client?: any): Pro
     !forceRefresh &&
     cachedToken &&
     cachedToken.userId === creds.userId &&
-    cachedToken.expiresAt > Date.now() + 5_000
+    cachedToken.expiresAt > Date.now() + 60_000
   ) {
     return { ok: true, token: cachedToken.token, expiresAt: cachedToken.expiresAt };
   }
 
-  try {
-    const response = await fetch(`${creds.baseUrl}/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userID: creds.userId, secretKey: creds.secretKey }),
-    });
-
-    const text = await response.text();
-    let parsed: unknown = text;
-    try {
-      parsed = JSON.parse(text) as unknown;
-    } catch {
-      // respuesta no-JSON
+  if (!forceRefresh) {
+    const persisted = readPersistedToken(stored, creds.userId);
+    if (persisted) {
+      cachedToken = persisted;
+      return { ok: true, token: persisted.token, expiresAt: persisted.expiresAt };
     }
-
-    if (!response.ok) {
-      console.error(`Bazik /token falló [${response.status}]: ${text}`);
-      return { ok: false, error: `Bazik rechazó la autenticación (HTTP ${response.status}).` };
-    }
-
-    const { token, expiresAt } = extractToken(parsed);
-    if (!token) {
-      console.error("Bazik /token: respuesta sin token reconocible", parsed);
-      return { ok: false, error: "Bazik no devolvió un token reconocible." };
-    }
-
-    const finalExpiresAt = expiresAt ?? Date.now() + 55 * 60 * 1000; // fallback ~55min
-    cachedToken = { token, expiresAt: finalExpiresAt, userId: creds.userId };
-
-    return { ok: true, token, expiresAt: finalExpiresAt };
-  } catch (error) {
-    console.error("Bazik /token lanzó error:", error);
-    return { ok: false, error: "No se pudo contactar a Bazik para autenticar." };
   }
+
+  const maxAttempts = 2;
+  let lastError = "No se pudo contactar a Bazik para autenticar.";
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const response = await fetch(`${creds.baseUrl}/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userID: creds.userId, secretKey: creds.secretKey }),
+        signal: AbortSignal.timeout(12_000),
+      });
+
+      const text = await response.text();
+      let parsed: unknown = text;
+      try {
+        parsed = JSON.parse(text) as unknown;
+      } catch {
+        // respuesta no-JSON
+      }
+
+      if (!response.ok) {
+        console.error(`Bazik /token falló [${response.status}] (intento ${attempt}): ${text}`);
+        const pObj = (typeof parsed === "object" && parsed ? parsed : {}) as Record<string, unknown>;
+        const detail = [pObj["error"], pObj["message"]].filter(Boolean).join(" — ");
+
+        if (response.status >= 500) {
+          lastError = `Caída temporal del servidor de Bazik (HTTP ${response.status}${detail ? `: ${detail}` : ""}). Tus credenciales siguen guardadas; se reconectará automáticamente cuando Bazik restablezca su base de datos.`;
+          if (attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 800));
+            continue;
+          }
+          return { ok: false, error: lastError };
+        }
+
+        return {
+          ok: false,
+          error: `Bazik rechazó la autenticación (HTTP ${response.status}${detail ? `: ${detail}` : ""}).`,
+        };
+      }
+
+      const { token, expiresAt } = extractToken(parsed);
+      if (!token) {
+        console.error("Bazik /token: respuesta sin token reconocible", parsed);
+        return { ok: false, error: "Bazik no devolvió un token reconocible." };
+      }
+
+      const finalExpiresAt = expiresAt ?? Date.now() + 55 * 60 * 1000; // fallback ~55min
+      cachedToken = { token, expiresAt: finalExpiresAt, userId: creds.userId };
+
+      try {
+        await saveStoredCred(
+          "BAZIK_CACHED_TOKEN",
+          JSON.stringify(cachedToken),
+          "system",
+          client,
+        );
+      } catch {
+        // persistencia opcional
+      }
+
+      return { ok: true, token, expiresAt: finalExpiresAt };
+    } catch (error: any) {
+      const isTimeout =
+        error?.name === "TimeoutError" ||
+        error?.name === "AbortError" ||
+        String(error?.message || "").toLowerCase().includes("timeout");
+      console.error(`Bazik /token lanzó error (intento ${attempt}):`, error);
+      lastError = isTimeout
+        ? "El servidor de Bazik (api.bazik.io/token) no respondió a tiempo (timeout). Tus credenciales están guardadas y se reconectará automáticamente cuando Bazik restablezca el servicio."
+        : "No se pudo contactar a Bazik para autenticar.";
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 800));
+        continue;
+      }
+    }
+  }
+
+  return { ok: false, error: lastError };
 }
 
 // --- Consulta y Sincronización de Saldo Bazik ---------------------------
@@ -332,6 +412,7 @@ export async function bazikFetchBalance(client?: any): Promise<BazikBalanceResul
             Authorization: `Bearer ${auth.token}`,
             "Content-Type": "application/json",
           },
+          signal: AbortSignal.timeout(8_000),
         });
 
         if (response.ok) {
@@ -712,7 +793,17 @@ export async function bazikPayout(input: BazikPayoutInput): Promise<BazikResult>
     reference: ref,
   });
 
-  const first = await bazikPost(creds.baseUrl, primaryPath, auth.token, body);
+  let first = await bazikPost(creds.baseUrl, primaryPath, auth.token, body);
+
+  // Si el token en caché expiró o fue revocado (HTTP 401), renovarlo una sola vez
+  // (401 ocurre antes de procesar la transacción, por lo que es seguro reintentar).
+  if (!first.ok && first.status === 401) {
+    clearBazikTokenCache();
+    const refreshed = await bazikAuthenticate(true);
+    if (refreshed.ok) {
+      first = await bazikPost(creds.baseUrl, primaryPath, refreshed.token, body);
+    }
+  }
 
   // No hacemos fallback automático a otra ruta: si un payout de dinero
   // devuelve un resultado incierto, reintentar podría duplicar el pago.
@@ -738,6 +829,7 @@ async function bazikPost(
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(30_000),
     });
   } catch (error) {
     console.error(`Bazik ${path} lanzó error de red:`, error);
