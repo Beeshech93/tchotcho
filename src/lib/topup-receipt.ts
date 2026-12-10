@@ -73,6 +73,7 @@ export type TopupReceiptInput = {
   pay_amount?: number | string | null;
   pay_currency?: string | null;
   provider_ref?: string | null;
+  provider_response?: Record<string, any> | null;
   status_detail?: string | null;
 };
 
@@ -87,13 +88,14 @@ export function openTopupReceipt(t: TopupReceiptInput, performerName?: string | 
     return;
   }
 
+  const meta = (t.provider_response || {}) as Record<string, any>;
   const statusText = TOPUP_STATUS_LABEL[t.status] ?? t.status;
-  const paymentName = paymentLabel(t.payment_method || "wallet");
+  const paymentName = paymentLabel(t.payment_method || meta["payment_method"] || "wallet");
   const payAmount = Number(t.pay_amount ?? t.amount ?? 0);
   const payCurrency = t.pay_currency || t.currency || "HTG";
   const recvAmount = Number(t.amount ?? 0);
   const recvCurrency = t.currency || "HTG";
-  const originLabel = t.origin_country || payCurrency;
+  const originLabel = t.origin_country || meta["origin_country"] || payCurrency;
   const destLabel = t.country_code || recvCurrency;
   const performedBy = performerName?.trim() || "Usuario Tcho-Tcho";
 

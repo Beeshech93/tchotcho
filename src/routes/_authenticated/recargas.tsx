@@ -947,6 +947,9 @@ function Recargas() {
             const payCur = t2.pay_currency || t2.currency;
             const recvAmt = Number(t2.amount);
             const recvCur = t2.currency;
+            const meta = ((t2 as any).provider_response || {}) as Record<string, any>;
+            const originLabel = t2.origin_country || meta["origin_country"] || payCur;
+            const methodRaw = t2.payment_method || meta["payment_method"] || "wallet";
 
             return (
               <div
@@ -963,8 +966,8 @@ function Recargas() {
                     </p>
                     <p className="text-[11px] text-slate-500 truncate mt-0.5">
                       <span className="font-mono font-semibold text-slate-700">{t2.reference}</span>{" "}
-                      · {t2.origin_country || payCur} → {t2.country_code || recvCur} ·{" "}
-                      {paymentLabel(t2.payment_method || "wallet")} · {shortDate(t2.created_at)}
+                      · {originLabel} → {t2.country_code || recvCur} ·{" "}
+                      {paymentLabel(methodRaw)} · {shortDate(t2.created_at)}
                     </p>
                   </div>
                 </div>

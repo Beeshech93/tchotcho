@@ -200,6 +200,9 @@ export function TopupsPanel() {
           const payCurrency = t.pay_currency || t.currency;
           const recvAmount = Number(t.amount);
           const recvCurrency = t.currency;
+          const meta = ((t as any).provider_response || {}) as Record<string, any>;
+          const originLabel = t.origin_country || meta["origin_country"] || payCurrency;
+          const methodRaw = t.payment_method || meta["payment_method"] || "wallet";
 
           return (
             <div
@@ -217,13 +220,13 @@ export function TopupsPanel() {
                   {userName && (
                     <Badge className="bg-emerald-50 text-emerald-800 border-2 border-emerald-200 text-[11px] font-bold gap-1 py-0 px-2 shadow-2xs">
                       <UserCheck className="size-3 text-emerald-700" />
-                      {t.payment_method === "agent_wallet" ? "Agente" : "Usuario"}: {userName}
+                      {methodRaw === "agent_wallet" ? "Agente" : "Usuario"}: {userName}
                     </Badge>
                   )}
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  {t.reference} · {t.origin_country || payCurrency} → {t.country_code || recvCurrency}{" "}
-                  · {paymentLabel(t.payment_method || "wallet")} · {shortDate(t.created_at)}
+                  {t.reference} · {originLabel} → {t.country_code || recvCurrency}{" "}
+                  · {paymentLabel(methodRaw)} · {shortDate(t.created_at)}
                 </p>
                 {t.status_detail && (
                   <p className="text-xs text-muted-foreground">{t.status_detail}</p>

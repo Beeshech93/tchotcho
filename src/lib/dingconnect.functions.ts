@@ -27,9 +27,10 @@ export const dingSendTopup = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input: DingTopupInput) => parseDingTopupInput(input))
   .handler(async ({ data, context }) => {
-    const { dingValidateAccountNumber } = await import("@/lib/dingconnect.server");
+    const { dingValidateAccountNumber, normalizeDingSku } = await import("@/lib/dingconnect.server");
+    const effectiveSku = normalizeDingSku(data.skuCode, data.operator, data.countryCode);
     const validation = await dingValidateAccountNumber({
-      skuCode: data.skuCode,
+      skuCode: effectiveSku,
       sendValue: data.topupAmount ?? data.amount,
       sendCurrency: data.topupCurrency ?? "",
       accountNumber: data.phone,
@@ -175,23 +176,26 @@ export const dingSendTopup = createServerFn({ method: "POST" })
       });
     }
 
-    // Registrar registro de topup
+    // Registrar registro de topup usando únicamente columnas existentes en Supabase
     const realWalletId =
       targetWallet?.id && !targetWallet.id.startsWith("virt-") ? targetWallet.id : null;
-    const { data: directTopup, error: insertError } = await supabaseAdmin
+    const { data: directTopup, error: insertError } = await (supabaseAdmin as any)
       .from("topups")
       .insert({
         user_id: context.userId,
         wallet_id: realWalletId,
-        sku_code: data.skuCode,
+        sku_code: effectiveSku,
         operator: data.operator ?? "",
-        country_code: data.countryCode ?? "",
+        country_code: data.countryCode ?? "HT",
         phone: data.phone,
-        amount: data.amount,
+        amount: data.topupAmount ?? data.amount,
         currency: data.topupCurrency || "HTG",
-        pay_amount: data.topupAmount ?? data.amount,
+        pay_amount: data.amount,
         pay_currency: targetWallet?.currency?.replace("_RECARGAS", "") || data.topupCurrency || "HTG",
-        payment_method: isAdminUser ? "admin_direct" : "agent_wallet",
+        provider: "ding",
+        provider_response: {
+          payment_method: isAdminUser ? "admin_direct" : "agent_wallet",
+        },
         status: "pending",
         reference: topupRef,
       })
@@ -199,18 +203,23 @@ export const dingSendTopup = createServerFn({ method: "POST" })
       .single();
 
     if (insertError || !directTopup) {
-      // Revertir si hubo descuento
+      // Revertir si hubo descuento (soporta billeteras reales y virtuales)
       if (targetWallet && !isAdminUser) {
-        const { data: freshW } = await supabaseAdmin
-          .from("wallets")
-          .select("balance")
-          .eq("id", targetWallet.id)
-          .single();
-        const cur = Number(freshW?.balance) || 0;
-        await supabaseAdmin
-          .from("wallets")
-          .update({ balance: cur + requiredAmount })
-          .eq("id", targetWallet.id);
+        const { getUserWallet, setUserWalletBalance } = await import("@/lib/wallet-storage.server");
+        const fresh = await getUserWallet(supabaseAdmin, context.userId, targetWallet.currency);
+        const cur = Number(fresh?.balance ?? targetWallet.balance ?? 0);
+        await setUserWalletBalance(
+          supabaseAdmin,
+          context.userId,
+          targetWallet.currency,
+          Math.round((cur + requiredAmount) * 100) / 100,
+          fresh ?? {
+            ...targetWallet,
+            user_id: context.userId,
+            status: "active",
+            isVirtual: targetWallet.id.startsWith("virt-"),
+          },
+        );
       }
       throw new Error(insertError?.message ?? "No se pudo registrar la recarga");
     }
@@ -225,7 +234,7 @@ export const dingSendTopup = createServerFn({ method: "POST" })
     const { dingSendTransfer, applyDingResult } = await import("@/lib/dingconnect.server");
     try {
       const res = await dingSendTransfer({
-        skuCode: data.skuCode,
+        skuCode: effectiveSku,
         sendValue: data.topupAmount ?? Number(topupRow.amount),
         sendCurrency: data.topupCurrency ?? topupRow.currency,
         accountNumber: data.phone,
@@ -240,25 +249,34 @@ export const dingSendTopup = createServerFn({ method: "POST" })
     } catch (e) {
       // Revertir saldo del agente en caso de fallo técnico del proveedor
       if (targetWallet && !isAdminUser) {
-        const { data: freshW } = await supabaseAdmin
-          .from("wallets")
-          .select("balance")
-          .eq("id", targetWallet.id)
-          .single();
-        const cur = Number(freshW?.balance) || 0;
-        await supabaseAdmin
-          .from("wallets")
-          .update({ balance: cur + requiredAmount })
-          .eq("id", targetWallet.id);
+        const { getUserWallet, setUserWalletBalance, recordWalletTx } = await import(
+          "@/lib/wallet-storage.server"
+        );
+        const fresh = await getUserWallet(supabaseAdmin, context.userId, targetWallet.currency);
+        const cur = Number(fresh?.balance ?? targetWallet.balance ?? 0);
+        const restored = await setUserWalletBalance(
+          supabaseAdmin,
+          context.userId,
+          targetWallet.currency,
+          Math.round((cur + requiredAmount) * 100) / 100,
+          fresh ?? {
+            ...targetWallet,
+            user_id: context.userId,
+            status: "active",
+            isVirtual: targetWallet.id.startsWith("virt-"),
+          },
+        );
 
-        await supabaseAdmin.from("wallet_transactions").insert({
-          wallet_id: targetWallet.id,
-          user_id: context.userId,
+        await recordWalletTx(supabaseAdmin, {
+          userId: context.userId,
+          walletId: restored.id,
           kind: "agent_topup_refund",
           amount: requiredAmount,
           currency: targetWallet.currency,
           description: `Reembolso por error de proveedor en recarga ${topupRow.reference}`,
         });
+
+        await supabaseAdmin.from("topups").update({ refunded: true }).eq("id", topupRow.id);
       }
 
       await applyDingResult({
@@ -298,16 +316,54 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
     }) => input,
   )
   .handler(async ({ data, context }) => {
-    const { dingValidateAccountNumber } = await import("@/lib/dingconnect.server");
+    const { dingValidateAccountNumber, normalizeDingSku } = await import("@/lib/dingconnect.server");
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+
+    const effectiveSku = normalizeDingSku(data.skuCode, data.operator, data.countryCode);
+    let effectiveTopupAmount = Number(data.topupAmount) || Number(data.payAmount) || 0;
+    let effectiveTopupCurrency = (data.topupCurrency || "HTG").toUpperCase();
+
+    // Si el destino es Haití y el cliente envió la moneda local (ej. MXN) sin convertir, convertir a HTG con topup_rates / exchange_rates
+    if ((data.countryCode || "HT").toUpperCase() === "HT" && effectiveTopupCurrency !== "HTG") {
+      const fromCur = (data.payCurrency || effectiveTopupCurrency).toUpperCase();
+      let convRate: number | null = null;
+      const { data: tRate } = await supabaseAdmin
+        .from("topup_rates")
+        .select("rate")
+        .eq("is_active", true)
+        .eq("from_currency", fromCur)
+        .eq("to_currency", "HTG")
+        .order("updated_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (tRate?.rate && Number(tRate.rate) > 0) {
+        convRate = Number(tRate.rate);
+      } else {
+        const { data: eRate } = await supabaseAdmin
+          .from("exchange_rates")
+          .select("rate")
+          .eq("is_active", true)
+          .eq("from_currency", fromCur)
+          .eq("to_currency", "HTG")
+          .order("updated_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (eRate?.rate && Number(eRate.rate) > 0) convRate = Number(eRate.rate);
+      }
+      if (convRate && convRate > 0) {
+        effectiveTopupAmount = Math.round(Number(data.payAmount) * convRate * 100) / 100;
+        effectiveTopupCurrency = "HTG";
+      }
+    }
+
     const validation = await dingValidateAccountNumber({
-      skuCode: data.skuCode,
-      sendValue: data.topupAmount,
-      sendCurrency: data.topupCurrency,
+      skuCode: effectiveSku,
+      sendValue: effectiveTopupAmount,
+      sendCurrency: effectiveTopupCurrency,
       accountNumber: data.phone,
     });
     if (!validation.ok) throw new Error(validation.reason);
 
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { verifyIsAdmin, verifyIsStaff } = await import("@/lib/admin.server");
     const isAdminUser = await verifyIsAdmin(context);
     const isStaffUser = isAdminUser || (await verifyIsStaff(context));
@@ -325,48 +381,34 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
       }
     }
 
-    let topup: { id: string; reference: string; currency: string } | null = null;
-    const { data: row, error } = await context.supabase.rpc("create_topup_pending", {
-      _sku_code: data.skuCode,
-      _operator: data.operator ?? "",
-      _country_code: data.countryCode ?? "",
-      _phone: data.phone,
-      _amount: data.topupAmount,
-      _currency: data.topupCurrency,
-      _payment_method: data.paymentMethod,
-      _origin_country: data.originCountry,
-    });
-
-    if (row && !error) {
-      topup = row as unknown as { id: string; reference: string; currency: string };
-    } else {
-      // Fallback si la función RPC no está en el schema cache
-      const genRef = "TOP-" + Math.random().toString(36).substring(2, 10).toUpperCase();
-      const { data: directTopup, error: directErr } = await supabaseAdmin
-        .from("topups")
-        .insert({
-          user_id: context.userId,
-          sku_code: data.skuCode,
-          operator: data.operator ?? "",
-          country_code: data.countryCode ?? "",
+    const genRef = "TOP-" + Math.random().toString(36).substring(2, 10).toUpperCase();
+    const { data: directTopup, error: directErr } = await (supabaseAdmin as any)
+      .from("topups")
+      .insert({
+        user_id: context.userId,
+        sku_code: effectiveSku,
+        operator: data.operator ?? "",
+        country_code: data.countryCode ?? "HT",
+        phone: data.phone,
+        amount: effectiveTopupAmount,
+        currency: effectiveTopupCurrency || "HTG",
+        pay_amount: data.payAmount,
+        pay_currency: data.payCurrency || "USD",
+        provider: "ding",
+        provider_response: {
           origin_country: data.originCountry ?? "",
           payment_method: data.paymentMethod ?? "card",
-          phone: data.phone,
-          amount: data.topupAmount,
-          currency: data.topupCurrency || "HTG",
-          pay_amount: data.payAmount,
-          pay_currency: data.payCurrency || "USD",
-          status: "pending",
-          reference: genRef,
-        })
-        .select("id, reference, currency")
-        .single();
+        },
+        status: "pending",
+        reference: genRef,
+      })
+      .select("id, reference, currency")
+      .single();
 
-      if (directErr || !directTopup) {
-        throw new Error(directErr?.message ?? error?.message ?? "No se pudo registrar la recarga");
-      }
-      topup = directTopup;
+    if (directErr || !directTopup) {
+      throw new Error(directErr?.message ?? "No se pudo registrar la recarga");
     }
+    const topup: { id: string; reference: string; currency: string } = directTopup;
 
     if (data.paymentMethod === "direct") {
       if (!isAdminUser) {
@@ -376,9 +418,9 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
       const { dingSendTransfer, applyDingResult } = await import("@/lib/dingconnect.server");
       try {
         const res = await dingSendTransfer({
-          skuCode: data.skuCode,
-          sendValue: data.topupAmount,
-          sendCurrency: data.topupCurrency,
+          skuCode: effectiveSku,
+          sendValue: effectiveTopupAmount,
+          sendCurrency: effectiveTopupCurrency,
           accountNumber: data.phone,
           distributorRef: topup.reference,
         });
@@ -406,7 +448,6 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
 
     // BILLETERA DE RECARGAS DE AGENTE: Descuento directo de saldo operativo (real o virtual)
     if (data.paymentMethod === "agent_wallet") {
-      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
       const { getUserWallet, setUserWalletBalance, recordWalletTx } = await import(
         "@/lib/wallet-storage.server"
       );
@@ -429,7 +470,7 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
       } catch {}
 
       const payCur = (data.payCurrency || userCountryCurrency || "HTG").toUpperCase();
-      const topupCur = (data.topupCurrency || "HTG").toUpperCase();
+      const topupCur = (effectiveTopupCurrency || "HTG").toUpperCase();
       const candidates = Array.from(
         new Set([
           `${userCountryCurrency}_RECARGAS`,
@@ -441,7 +482,7 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
       );
 
       let topupWallet: Awaited<ReturnType<typeof getUserWallet>> = null;
-      let requiredAmount = Number(data.payAmount || data.topupAmount);
+      let requiredAmount = Number(data.payAmount || effectiveTopupAmount);
 
       for (const cand of candidates) {
         const w = await getUserWallet(supabaseAdmin, context.userId, cand);
@@ -449,10 +490,10 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
         const baseCur = w.currency.replace("_RECARGAS", "");
         const needed =
           baseCur === payCur
-            ? Number(data.payAmount || data.topupAmount)
+            ? Number(data.payAmount || effectiveTopupAmount)
             : baseCur === topupCur
-              ? Number(data.topupAmount)
-              : Number(data.payAmount || data.topupAmount);
+              ? Number(effectiveTopupAmount)
+              : Number(data.payAmount || effectiveTopupAmount);
 
         if (w.balance >= needed && w.balance > 0) {
           topupWallet = w;
@@ -466,6 +507,13 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
       }
 
       if (!topupWallet) {
+        await supabaseAdmin
+          .from("topups")
+          .update({
+            status: "failed",
+            status_detail: `Sin Billetera de Recargas (${userCountryCurrency})`,
+          })
+          .eq("id", topup.id);
         throw new Error(
           `No tienes una Billetera de Recargas (${userCountryCurrency}) configurada. Sin saldo operativo no puedes enviar recargas. Contacta a un administrador para recargar tu cuenta.`,
         );
@@ -475,6 +523,13 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
       const walletDisplayCur = topupWallet.currency.replace("_RECARGAS", "");
 
       if (currentBal < requiredAmount || currentBal <= 0) {
+        await supabaseAdmin
+          .from("topups")
+          .update({
+            status: "failed",
+            status_detail: "Saldo insuficiente en Billetera de Recargas",
+          })
+          .eq("id", topup.id);
         throw new Error(
           `Saldo insuficiente en tu Billetera de Recargas. Tu saldo actual es de ${currentBal.toLocaleString()} ${walletDisplayCur} y esta recarga requiere ${requiredAmount.toLocaleString()} ${walletDisplayCur}. Como agente, no puedes realizar transacciones sin saldo suficiente. Contacta a un administrador para recargar tu cuenta.`,
         );
@@ -490,6 +545,13 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
         topupWallet,
       );
 
+      if (!topupWallet.isVirtual && topupWallet.id) {
+        await supabaseAdmin
+          .from("topups")
+          .update({ wallet_id: topupWallet.id })
+          .eq("id", topup.id);
+      }
+
       await recordWalletTx(supabaseAdmin, {
         userId: context.userId,
         walletId: topupWallet.id,
@@ -503,9 +565,9 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
       const { dingSendTransfer, applyDingResult } = await import("@/lib/dingconnect.server");
       try {
         const res = await dingSendTransfer({
-          skuCode: data.skuCode,
-          sendValue: data.topupAmount,
-          sendCurrency: data.topupCurrency,
+          skuCode: effectiveSku,
+          sendValue: effectiveTopupAmount,
+          sendCurrency: effectiveTopupCurrency,
           accountNumber: data.phone,
           distributorRef: topup.reference,
         });
@@ -539,6 +601,8 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
           currency: topupWallet.currency,
           description: `Reembolso por error de proveedor en recarga ${topup.reference}: ${err?.message || "Fallo técnico"}`,
         });
+
+        await supabaseAdmin.from("topups").update({ refunded: true }).eq("id", topup.id);
 
         await applyDingResult({
           reference: topup.reference,

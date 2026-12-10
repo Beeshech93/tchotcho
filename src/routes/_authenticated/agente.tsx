@@ -54,8 +54,8 @@ import {
   agentCreateCashTransfer,
   agentConfirmCashPayment,
 } from "@/lib/transfers.functions";
-import { dingCreateTopupCheckout } from "@/lib/dingconnect.functions";
-import { useCountries, useRate, fallbackRate } from "@/hooks/useCorridors";
+import { dingCreateTopupCheckout, dingListProducts } from "@/lib/dingconnect.functions";
+import { useCountries, useRate, useTopupRate, fallbackRate } from "@/hooks/useCorridors";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -251,8 +251,70 @@ function Agente() {
   // Formulario de nueva recarga telefónica integrada en el panel
   const [topupPhone, setTopupPhone] = useState("");
   const [topupOperator, setTopupOperator] = useState("Digicel");
-  const [topupAmount, setTopupAmount] = useState("250");
+  const [topupAmount, setTopupAmount] = useState("100");
   const [isSubmittingTopup, setIsSubmittingTopup] = useState(false);
+
+  const listDingProducts = useServerFn(dingListProducts);
+  const { data: haitiProductsData } = useQuery({
+    queryKey: ["ding_products", "HT"],
+    queryFn: () => listDingProducts({ data: { countryCode: "HT" } }),
+    staleTime: 60_000,
+    enabled: Boolean(user?.id),
+  });
+
+  const { data: agentTopupRate } = useTopupRate(
+    agentCurrency === "HTG" ? undefined : agentCurrency,
+    agentCurrency === "HTG" ? undefined : "HTG",
+  );
+  const { data: agentCorridorHtgRate } = useRate(
+    agentCurrency === "HTG" ? undefined : agentCurrency,
+    agentCurrency === "HTG" ? undefined : "HTG",
+  );
+
+  const effectiveTopupRateToHtg = useMemo(() => {
+    if (agentCurrency === "HTG") return 1;
+    const tRate = Number(agentTopupRate?.rate ?? 0);
+    if (tRate > 0) return tRate;
+    const cRate = Number(agentCorridorHtgRate?.rate ?? 0);
+    if (cRate > 0) return cRate;
+    const fb = fallbackRate(agentCurrency, "HTG");
+    return Number(fb?.rate ?? 0);
+  }, [agentCurrency, agentTopupRate?.rate, agentCorridorHtgRate?.rate]);
+
+  const activeTopupProduct = useMemo(() => {
+    const items = haitiProductsData?.items ?? [];
+    const opKey = topupOperator.toLowerCase();
+    const opMatches = items.filter((p) => {
+      const label = `${p.operator} ${p.skuCode} ${p.planName}`.toLowerCase();
+      if (opKey === "digicel") return label.includes("digicel") || label.includes("_dc_");
+      return label.includes("natcom") || label.includes("_nm_");
+    });
+    const variableProduct = opMatches.find(
+      (p) =>
+        p.minValue != null &&
+        p.maxValue != null &&
+        Number(p.maxValue) > Number(p.minValue),
+    );
+    return variableProduct ?? opMatches[0] ?? null;
+  }, [haitiProductsData?.items, topupOperator]);
+
+  const topupMinHtg = Number(
+    activeTopupProduct?.minValue ?? (topupOperator === "Natcom" ? 242.7 : 526.87),
+  );
+  const topupMaxHtg = Number(
+    activeTopupProduct?.maxValue ?? (topupOperator === "Natcom" ? 9999.16 : 9588.84),
+  );
+  const parsedTopupPayAmount = Number(topupAmount) || 0;
+  const estimatedTopupHtg = useMemo(() => {
+    if (parsedTopupPayAmount <= 0 || effectiveTopupRateToHtg <= 0) return 0;
+    return Math.round(parsedTopupPayAmount * effectiveTopupRateToHtg * 100) / 100;
+  }, [parsedTopupPayAmount, effectiveTopupRateToHtg]);
+  const topupOutOfRange =
+    parsedTopupPayAmount > 0 &&
+    estimatedTopupHtg > 0 &&
+    (estimatedTopupHtg < topupMinHtg || estimatedTopupHtg > topupMaxHtg);
+  const suggestedMinPayAmount =
+    effectiveTopupRateToHtg > 0 ? Math.ceil(topupMinHtg / effectiveTopupRateToHtg) : null;
 
   // Consultar recargas realizadas por este agente
   const { data: agentTopups, isLoading: isLoadingTopups } = useQuery({
@@ -505,6 +567,18 @@ function Agente() {
       return;
     }
 
+    if (effectiveTopupRateToHtg <= 0 || estimatedTopupHtg <= 0) {
+      toast.error(`Falta configurar la tasa de recarga (${agentCurrency} → HTG).`);
+      return;
+    }
+
+    if (estimatedTopupHtg < topupMinHtg || estimatedTopupHtg > topupMaxHtg) {
+      toast.error(
+        `El proveedor permite recargas entre ${topupMinHtg} y ${topupMaxHtg} HTG (mínimo aprox. ${suggestedMinPayAmount ?? ""} ${agentCurrency}).`,
+      );
+      return;
+    }
+
     if (!isAdmin && (topupsBalance < numAmount || topupsBalance <= 0)) {
       toast.error(
         `Saldo insuficiente en tu Billetera de Recargas. Tu saldo actual es de ${topupsBalance.toLocaleString()} ${agentCurrency} y esta recarga requiere ${numAmount.toLocaleString()} ${agentCurrency}. Sin saldo no puedes realizar envíos.`,
@@ -514,17 +588,19 @@ function Agente() {
 
     setIsSubmittingTopup(true);
     try {
-      const sku = topupOperator === "Natcom" ? "NATCOM_HTG" : "DIGICEL_HTG";
+      const sku =
+        activeTopupProduct?.skuCode ||
+        (topupOperator === "Natcom" ? "HT_NM_TopUp" : "HT_DC_TopUp");
       const res = await createTopupCheckout({
         data: {
           skuCode: sku,
-          operator: topupOperator,
+          operator: activeTopupProduct?.operator || topupOperator,
           countryCode: "HT",
           phone: formattedPhone,
           payAmount: numAmount,
           payCurrency: agentCurrency,
-          topupAmount: numAmount,
-          topupCurrency: agentCurrency,
+          topupAmount: estimatedTopupHtg,
+          topupCurrency: "HTG",
           paymentMethod: "agent_wallet",
           originCountry: countryInfo.code || "HT",
         },
@@ -534,7 +610,7 @@ function Agente() {
         toast.success(`¡Recarga enviada con éxito! Ref: ${(res as any).reference}`);
         setOpenTopupModal(false);
         setTopupPhone("");
-        setTopupAmount("250");
+        setTopupAmount("100");
         qc.invalidateQueries({ queryKey: ["agent-topups"] });
         qc.invalidateQueries({ queryKey: ["wallets"] });
         qc.invalidateQueries({ queryKey: ["agent-wallet-txs"] });
@@ -979,7 +1055,11 @@ function Agente() {
                     const payCur = topup.pay_currency || topup.currency || agentCurrency;
                     const recvAmt = Number(topup.amount ?? 0);
                     const recvCur = topup.currency || agentCurrency;
-                    const originLabel = topup.origin_country || countryInfo.code || payCur;
+                    const meta = (topup.provider_response || {}) as Record<string, any>;
+                    const originLabel =
+                      topup.origin_country || meta["origin_country"] || countryInfo.code || payCur;
+                    const methodRaw =
+                      topup.payment_method || meta["payment_method"] || "agent_wallet";
                     const destLabel = topup.country_code || recvCur;
 
                     return (
@@ -1016,7 +1096,7 @@ function Agente() {
                               variant="outline"
                               className="border-emerald-300 text-emerald-800 bg-emerald-50 text-[10px] font-extrabold py-0.5"
                             >
-                              📱 {paymentLabel(topup.payment_method || "agent_wallet")}
+                              📱 {paymentLabel(methodRaw)}
                             </Badge>
                           </div>
 
@@ -1809,6 +1889,29 @@ function Agente() {
                   </button>
                 ))}
               </div>
+              {parsedTopupPayAmount > 0 && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-600 font-semibold">Destinatario recibe:</span>
+                    <span className="font-mono font-black text-emerald-700">
+                      {estimatedTopupHtg > 0
+                        ? `${estimatedTopupHtg.toLocaleString()} HTG`
+                        : "Sin tasa configurada"}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Rango permitido: {topupMinHtg.toLocaleString()} – {topupMaxHtg.toLocaleString()} HTG
+                    {suggestedMinPayAmount != null
+                      ? ` (mín. aprox. ${suggestedMinPayAmount} ${agentCurrency})`
+                      : ""}
+                  </p>
+                  {topupOutOfRange && (
+                    <p className="text-[11px] font-bold text-rose-700">
+                      ⚠️ El monto convertido ({estimatedTopupHtg.toLocaleString()} HTG) está fuera del rango del operador.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Estado de Billetera de Recargas */}
@@ -1851,6 +1954,7 @@ function Agente() {
                   isSubmittingTopup ||
                   !topupPhone.trim() ||
                   Number(topupAmount) <= 0 ||
+                  topupOutOfRange ||
                   (!isAdmin && topupsBalance < Number(topupAmount))
                 }
                 className="gap-2 bg-cyan-600 hover:bg-cyan-700 text-white font-extrabold text-sm shadow-md rounded-xl py-2.5"
@@ -1860,7 +1964,9 @@ function Agente() {
                   ? "Enviando recarga..."
                   : !isAdmin && topupsBalance < Number(topupAmount)
                     ? "Saldo insuficiente"
-                    : "Enviar Recarga Inmediata"}
+                    : topupOutOfRange
+                      ? "Monto fuera de rango"
+                      : "Enviar Recarga Inmediata"}
               </Button>
             </DialogFooter>
           </form>

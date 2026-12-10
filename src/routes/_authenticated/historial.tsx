@@ -277,6 +277,9 @@ function Historial() {
           const payCurrency = tp.pay_currency || tp.currency;
           const recvAmount = Number(tp.amount);
           const recvCurrency = tp.currency;
+          const tpMeta = ((tp as any).provider_response || {}) as Record<string, any>;
+          const tpOrigin = tp.origin_country || tpMeta["origin_country"] || payCurrency;
+          const tpMethod = tp.payment_method || tpMeta["payment_method"] || "wallet";
 
           return (
             <Card key={`tp-${tp.id}`} className="transition-colors hover:bg-secondary/60">
@@ -298,8 +301,8 @@ function Historial() {
                       </Badge>
                     </div>
                     <p className="text-xs text-muted-foreground truncate">
-                      {tp.reference} · {tp.origin_country || payCurrency} →{" "}
-                      {tp.country_code || recvCurrency} · {paymentLabel(tp.payment_method || "wallet")}{" "}
+                      {tp.reference} · {tpOrigin} →{" "}
+                      {tp.country_code || recvCurrency} · {paymentLabel(tpMethod)}{" "}
                       · {shortDate(tp.created_at)}
                     </p>
                   </div>

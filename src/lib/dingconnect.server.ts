@@ -294,6 +294,71 @@ export async function dingProducts(countryCode: string): Promise<DingProduct[]> 
   });
 }
 
+export function normalizeDingSku(skuCode: string, operator?: string, countryCode?: string): string {
+  const s = (skuCode || "").trim();
+  const up = s.toUpperCase();
+  const op = (operator || "").toLowerCase();
+  const cc = (countryCode || "HT").toUpperCase();
+
+  if (up === "DIGICEL_HTG" || (cc === "HT" && !s && op.includes("digicel"))) {
+    return "HT_DC_TopUp";
+  }
+  if (up === "NATCOM_HTG" || (cc === "HT" && !s && op.includes("natcom"))) {
+    return "HT_NM_TopUp";
+  }
+  return s || "HT_DC_TopUp";
+}
+
+async function resolveSendPayloadForDing(opts: {
+  skuCode: string;
+  sendValue: number;
+  sendCurrency: string;
+  accountNumber: string;
+  distributorRef: string;
+  receiveValue?: number | undefined;
+  validateOnly: boolean;
+}): Promise<Record<string, any>> {
+  const skuCode = normalizeDingSku(opts.skuCode);
+  const body: Record<string, any> = {
+    SkuCode: skuCode,
+    AccountNumber: opts.accountNumber,
+    DistributorRef: opts.distributorRef,
+    ValidateOnly: opts.validateOnly,
+  };
+
+  const wantsReceive = opts.receiveValue != null || opts.sendCurrency.toUpperCase() === "HTG";
+  if (wantsReceive) {
+    const targetReceive = Number(opts.receiveValue ?? opts.sendValue);
+    try {
+      const est = (await dingFetch("/EstimatePrices", {
+        method: "POST",
+        body: JSON.stringify([
+          { SkuCode: skuCode, ReceiveValue: targetReceive, SendValue: 0, BatchItemRef: "est" },
+        ]),
+      })) as {
+        Items?: Array<{
+          Price?: { SendValue?: number; SendCurrencyIso?: string };
+        }>;
+      };
+      const price = est.Items?.[0]?.Price;
+      if (price && typeof price.SendValue === "number" && price.SendValue > 0) {
+        body["SendValue"] = price.SendValue;
+        body["SendCurrencyIso"] = price.SendCurrencyIso || "USD";
+        return body;
+      }
+    } catch (e) {
+      console.warn("DingConnect EstimatePrices fallback:", e);
+    }
+    body["ReceiveValue"] = targetReceive;
+    body["SendValue"] = 0;
+    return body;
+  }
+
+  body["SendValue"] = opts.sendValue;
+  if (opts.sendCurrency) body["SendCurrencyIso"] = opts.sendCurrency;
+  return body;
+}
+
 /** Envía la recarga al proveedor. La confirmación final llega por webhook. */
 export async function dingSendTransfer(opts: {
   skuCode: string;
@@ -303,20 +368,7 @@ export async function dingSendTransfer(opts: {
   distributorRef: string;
   receiveValue?: number;
 }) {
-  const isReceive = opts.receiveValue != null || opts.sendCurrency === "HTG";
-  const body: Record<string, any> = {
-    SkuCode: opts.skuCode,
-    AccountNumber: opts.accountNumber,
-    DistributorRef: opts.distributorRef,
-    ValidateOnly: false,
-  };
-  if (isReceive) {
-    body["ReceiveValue"] = opts.receiveValue ?? opts.sendValue;
-    body["SendValue"] = 0;
-  } else {
-    body["SendValue"] = opts.sendValue;
-    if (opts.sendCurrency) body["SendCurrencyIso"] = opts.sendCurrency;
-  }
+  const body = await resolveSendPayloadForDing({ ...opts, validateOnly: false });
 
   const raw = (await dingFetch("/SendTransfer", {
     method: "POST",
@@ -342,20 +394,11 @@ export async function dingValidateAccountNumber(opts: {
   receiveValue?: number;
 }): Promise<{ ok: true } | { ok: false; reason: string }> {
   try {
-    const isReceive = opts.receiveValue != null || opts.sendCurrency === "HTG";
-    const body: Record<string, any> = {
-      SkuCode: opts.skuCode,
-      AccountNumber: opts.accountNumber,
-      DistributorRef: `validate-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      ValidateOnly: true,
-    };
-    if (isReceive) {
-      body["ReceiveValue"] = opts.receiveValue ?? opts.sendValue;
-      body["SendValue"] = 0;
-    } else {
-      body["SendValue"] = opts.sendValue;
-      if (opts.sendCurrency) body["SendCurrencyIso"] = opts.sendCurrency;
-    }
+    const body = await resolveSendPayloadForDing({
+      ...opts,
+      distributorRef: `validate-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      validateOnly: true,
+    });
 
     const raw = (await dingFetch("/SendTransfer", {
       method: "POST",
@@ -512,34 +555,59 @@ export async function applyDingResult(opts: {
     return { ok: false, reason: error.message };
   }
 
-  if (next === "failed" && !topup.refunded && topup.wallet_id) {
-    const walletId = topup.wallet_id;
-    // pay_amount/pay_currency es lo que realmente se descontó de la
-    // billetera (puede diferir de amount/currency, que desde la tasa
-    // manual de recargas representa la moneda del operador, no la de la
-    // billetera). Las recargas creadas antes de ese cambio no tienen
-    // pay_amount, así que se usa amount/currency como respaldo.
-    const refundAmount = topup.pay_amount ?? topup.amount;
-    const refundCurrency = topup.pay_currency ?? topup.currency;
-    const { data: wallet } = await supabaseAdmin
-      .from("wallets")
-      .select("balance")
-      .eq("id", walletId)
-      .maybeSingle();
-    if (wallet) {
-      await supabaseAdmin
+  if (next === "failed" && !topup.refunded) {
+    const payMethod = String(((topup as any).provider_response as any)?.["payment_method"] || "");
+    const refundAmount = Number(topup.pay_amount ?? topup.amount ?? 0);
+    const refundCurrency = String(topup.pay_currency ?? topup.currency ?? "HTG");
+
+    if (topup.wallet_id && refundAmount > 0) {
+      const walletId = topup.wallet_id;
+      const { data: wallet } = await supabaseAdmin
         .from("wallets")
-        .update({ balance: Number(wallet.balance) + Number(refundAmount) })
-        .eq("id", walletId);
-      await supabaseAdmin.from("wallet_transactions").insert({
-        wallet_id: walletId,
-        user_id: topup.user_id,
-        kind: "topup_refund",
-        amount: Number(refundAmount),
-        currency: refundCurrency,
-        description: `Devolución de recarga ${topup.reference}`,
-      });
-      await supabaseAdmin.from("topups").update({ refunded: true }).eq("id", topup.id);
+        .select("balance, currency")
+        .eq("id", walletId)
+        .maybeSingle();
+      if (wallet) {
+        await supabaseAdmin
+          .from("wallets")
+          .update({ balance: Number(wallet.balance) + refundAmount })
+          .eq("id", walletId);
+        await supabaseAdmin.from("wallet_transactions").insert({
+          wallet_id: walletId,
+          user_id: topup.user_id,
+          kind: "topup_refund",
+          amount: refundAmount,
+          currency: wallet.currency || refundCurrency,
+          description: `Devolución de recarga ${topup.reference}`,
+        });
+        await supabaseAdmin.from("topups").update({ refunded: true }).eq("id", topup.id);
+      }
+    } else if (payMethod === "agent_wallet" && topup.user_id && refundAmount > 0) {
+      const { getUserWallet, setUserWalletBalance, recordWalletTx } = await import(
+        "@/lib/wallet-storage.server"
+      );
+      const vWallet =
+        (await getUserWallet(supabaseAdmin, topup.user_id, `${refundCurrency}_RECARGAS`)) ??
+        (await getUserWallet(supabaseAdmin, topup.user_id, refundCurrency));
+      if (vWallet) {
+        const nextBal = Math.round((Number(vWallet.balance || 0) + refundAmount) * 100) / 100;
+        const updated = await setUserWalletBalance(
+          supabaseAdmin,
+          topup.user_id,
+          vWallet.currency,
+          nextBal,
+          vWallet,
+        );
+        await recordWalletTx(supabaseAdmin, {
+          userId: topup.user_id,
+          walletId: updated.id,
+          kind: "agent_topup_refund",
+          amount: refundAmount,
+          currency: vWallet.currency,
+          description: `Devolución de recarga ${topup.reference}`,
+        });
+        await supabaseAdmin.from("topups").update({ refunded: true }).eq("id", topup.id);
+      }
     }
   }
 
