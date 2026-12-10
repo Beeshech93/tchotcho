@@ -527,10 +527,43 @@ export async function dingSendTransfer(opts: {
   const raw = (await dingFetch("/SendTransfer", {
     method: "POST",
     body: JSON.stringify(body),
-  })) as { TransferRecord?: { TransferId?: string | number; ProcessingState?: string } };
+  })) as {
+    TransferRecord?: {
+      TransferId?: string | number | { TransferRef?: string; DistributorRef?: string };
+      ProcessingState?: string;
+      ErrorCodes?: Array<{ Code?: string; Context?: string }>;
+    };
+  };
+
+  const tid = raw.TransferRecord?.TransferId;
+  const providerRef =
+    tid && typeof tid === "object"
+      ? tid.TransferRef
+        ? String(tid.TransferRef)
+        : null
+      : tid != null
+        ? String(tid)
+        : null;
+
+  const processingState = raw.TransferRecord?.ProcessingState ?? "Processing";
+  if (processingState.toLowerCase() === "failed") {
+    const errCodes = Array.isArray(raw.TransferRecord?.ErrorCodes)
+      ? raw.TransferRecord.ErrorCodes.map((e) =>
+          [e?.Code, e?.Context].filter(Boolean).join(": "),
+        )
+          .filter(Boolean)
+          .join(", ")
+      : "";
+    throw new Error(
+      errCodes
+        ? `DingConnect rechazó la recarga: ${errCodes}`
+        : "DingConnect rechazó la recarga (Failed).",
+    );
+  }
+
   return {
-    providerRef: raw.TransferRecord?.TransferId ? String(raw.TransferRecord.TransferId) : null,
-    processingState: raw.TransferRecord?.ProcessingState ?? "Processing",
+    providerRef,
+    processingState,
   };
 }
 
