@@ -31,7 +31,7 @@ export const bazikGetBalance = createServerFn({ method: "POST" })
     return bazikFetchBalance(context.supabase);
   });
 
-/** Consulta y sincroniza el saldo operativo real de Bazik. */
+/** Consulta y sincroniza el saldo operativo real de Bazik con las billeteras HTG de los administradores. */
 export const bazikSyncBalance = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input?: z.infer<typeof syncBalanceSchema>) =>
@@ -39,32 +39,18 @@ export const bazikSyncBalance = createServerFn({ method: "POST" })
   )
   .handler(async ({ data, context }) => {
     await requireAdmin(context);
-    const { bazikFetchBalance, saveStoredCred } = await import("@/lib/bazik.server");
-    let balance: number;
-    let source = "api";
-
-    if (typeof data?.manualBalance === "number" && !isNaN(data.manualBalance)) {
-      balance = Math.max(0, Math.round(data.manualBalance * 100) / 100);
-      source = "manual";
-    } else {
-      const res = await bazikFetchBalance(context.supabase);
-      if (!res.ok) throw new Error(res.error);
-      balance = res.balance;
-      source = res.source;
-    }
-
-    try {
-      await saveStoredCred("BAZIK_LAST_SYNCED_BALANCE", String(balance), context.userId, context.supabase);
-      await saveStoredCred("BAZIK_LAST_SYNCED_AT", new Date().toISOString(), context.userId, context.supabase);
-    } catch (saveErr) {
-      console.warn("No se pudo cachear el saldo:", saveErr);
-    }
+    const { bazikSyncBalanceToAdmin } = await import("@/lib/bazik.server");
+    const res = await bazikSyncBalanceToAdmin({
+      userId: context.userId,
+      ...(typeof data?.manualBalance === "number" ? { targetBalance: data.manualBalance } : {}),
+      client: context.supabase,
+    });
 
     return {
       ok: true,
-      balance,
-      source,
-      message: `Saldo operativo de Bazik (${balance.toLocaleString()} HTG) sincronizado exitosamente.`,
+      balance: res.syncedBalance,
+      source: res.source,
+      message: res.message,
     };
   });
 

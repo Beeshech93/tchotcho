@@ -710,7 +710,18 @@ export const dingStatus = createServerFn({ method: "POST" })
     const isAdmin = await verifyIsAdmin(context);
     if (!isAdmin) throw new Error("No autorizado");
     const { dingStatusInfo } = await import("@/lib/dingconnect.server");
-    return dingStatusInfo();
+    return dingStatusInfo(context.supabase, context.userId);
+  });
+
+/** Consulta y sincroniza el saldo de DingConnect con las billeteras de los administradores. */
+export const dingSyncBalance = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }) => {
+    const { verifyIsAdmin } = await import("@/lib/admin.server");
+    const isAdmin = await verifyIsAdmin(context);
+    if (!isAdmin) throw new Error("No autorizado");
+    const { dingSyncBalanceToAdmin } = await import("@/lib/dingconnect.server");
+    return dingSyncBalanceToAdmin({ userId: context.userId, client: context.supabase });
   });
 
 /** Guardar manualmente las credenciales de DingConnect (solo administradores). */

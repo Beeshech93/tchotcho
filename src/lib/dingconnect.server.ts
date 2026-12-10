@@ -6,6 +6,9 @@ export const DING_CRED_NAMES = [
   "DINGCONNECT_BASE_URL",
   "DINGCONNECT_API_KEY",
   "DINGCONNECT_WEBHOOK_SECRET",
+  "DINGCONNECT_LAST_SYNCED_BALANCE_USD",
+  "DINGCONNECT_LAST_SYNCED_BALANCE_HTG",
+  "DINGCONNECT_LAST_SYNCED_AT",
 ] as const;
 
 export type DingCredName = (typeof DING_CRED_NAMES)[number];
@@ -105,12 +108,163 @@ function pick(stored: Record<string, string>, name: DingCredName) {
   return process.env[name] ?? stored[name] ?? inMemoryCreds[name];
 }
 
-export async function dingStatusInfo(client?: any) {
+export async function dingStatusInfo(client?: any, userId?: string) {
   const stored = await loadDingCreds(client);
+  const hasApiKey = Boolean(pick(stored, "DINGCONNECT_API_KEY"));
+
+  let liveBalanceUsd: number | null = null;
+  let balanceCurrency = "USD";
+  let balanceError: string | undefined;
+
+  if (hasApiKey) {
+    try {
+      const balRes = await dingFetchBalance();
+      if (balRes.ok) {
+        liveBalanceUsd = balRes.balance;
+        balanceCurrency = balRes.currency;
+      } else {
+        balanceError = balRes.error;
+      }
+    } catch (e: any) {
+      balanceError = e?.message || "No se pudo consultar saldo DingConnect";
+    }
+  }
+
+  let adminTopupWalletHTG = 0;
+  let adminWalletUSD = 0;
+  if (userId) {
+    try {
+      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+      const { getUserWallet } = await import("@/lib/wallet-storage.server");
+      const [wUsd, wHtgRec] = await Promise.all([
+        getUserWallet(supabaseAdmin, userId, "USD"),
+        getUserWallet(supabaseAdmin, userId, "HTG_RECARGAS"),
+      ]);
+      adminWalletUSD = Number(wUsd?.balance ?? 0);
+      adminTopupWalletHTG = Number(wHtgRec?.balance ?? 0);
+    } catch {
+      // ignore
+    }
+  }
+
+  const cachedUsd = stored["DINGCONNECT_LAST_SYNCED_BALANCE_USD"];
+  const cachedHtg = stored["DINGCONNECT_LAST_SYNCED_BALANCE_HTG"];
+
   return {
     baseUrl: pick(stored, "DINGCONNECT_BASE_URL") ?? DEFAULT_BASE_URL,
-    hasApiKey: Boolean(pick(stored, "DINGCONNECT_API_KEY")),
+    hasApiKey,
     hasWebhookSecret: Boolean(pick(stored, "DINGCONNECT_WEBHOOK_SECRET")),
+    balanceUsd:
+      liveBalanceUsd !== null
+        ? liveBalanceUsd
+        : cachedUsd && !isNaN(Number(cachedUsd))
+          ? Number(cachedUsd)
+          : null,
+    balanceCurrency,
+    balanceHtg: cachedHtg && !isNaN(Number(cachedHtg)) ? Number(cachedHtg) : null,
+    lastSyncedAt: stored["DINGCONNECT_LAST_SYNCED_AT"] || null,
+    adminWalletUSD,
+    adminTopupWalletHTG,
+    ...(balanceError ? { balanceError } : {}),
+  };
+}
+
+export async function dingFetchBalance(): Promise<
+  { ok: true; balance: number; currency: string } | { ok: false; error: string }
+> {
+  try {
+    const raw = (await dingFetch("/GetBalance")) as {
+      Balance?: number;
+      CurrencyIso?: string;
+    };
+    const balance = Number(raw?.Balance ?? 0);
+    const currency = String(raw?.CurrencyIso || "USD").toUpperCase();
+    return { ok: true, balance: isNaN(balance) ? 0 : balance, currency };
+  } catch (e: any) {
+    return { ok: false, error: e?.message || "No se pudo consultar el saldo de DingConnect." };
+  }
+}
+
+export async function dingSyncBalanceToAdmin(options: {
+  userId: string;
+  client?: any;
+}): Promise<{
+  ok: boolean;
+  balanceUsd: number;
+  balanceHtg: number;
+  rateUsdToHtg: number;
+  message: string;
+}> {
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  const sb = supabaseAdmin ?? options.client;
+
+  const balRes = await dingFetchBalance();
+  if (!balRes.ok) {
+    throw new Error(balRes.error);
+  }
+
+  const balanceUsd = Math.round(balRes.balance * 100) / 100;
+
+  let rateUsdToHtg = 132.5;
+  try {
+    const { data: tRate } = await sb
+      .from("topup_rates")
+      .select("rate")
+      .eq("is_active", true)
+      .eq("from_currency", "USD")
+      .eq("to_currency", "HTG")
+      .order("updated_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (tRate?.rate && Number(tRate.rate) > 0) {
+      rateUsdToHtg = Number(tRate.rate);
+    } else {
+      const { data: eRate } = await sb
+        .from("exchange_rates")
+        .select("rate")
+        .eq("is_active", true)
+        .eq("from_currency", "USD")
+        .eq("to_currency", "HTG")
+        .order("updated_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (eRate?.rate && Number(eRate.rate) > 0) {
+        rateUsdToHtg = Number(eRate.rate);
+      }
+    }
+  } catch {}
+
+  const balanceHtg = Math.round(balanceUsd * rateUsdToHtg * 100) / 100;
+
+  await saveDingCred("DINGCONNECT_LAST_SYNCED_BALANCE_USD", String(balanceUsd), options.userId, sb);
+  await saveDingCred("DINGCONNECT_LAST_SYNCED_BALANCE_HTG", String(balanceHtg), options.userId, sb);
+  await saveDingCred("DINGCONNECT_LAST_SYNCED_AT", new Date().toISOString(), options.userId, sb);
+
+  const { getTargetAdminUserIds } = await import("@/lib/bazik.server");
+  const { getUserWallet, setUserWalletBalance } = await import("@/lib/wallet-storage.server");
+  const adminIds = await getTargetAdminUserIds(sb, options.userId);
+
+  for (const adminId of adminIds) {
+    try {
+      const curUsdW = await getUserWallet(sb, adminId, "USD");
+      await setUserWalletBalance(sb, adminId, "USD", balanceUsd, curUsdW);
+    } catch (e) {
+      console.warn(`[DingSync] Error actualizando USD admin ${adminId}:`, e);
+    }
+    try {
+      const curHtgRecW = await getUserWallet(sb, adminId, "HTG_RECARGAS");
+      await setUserWalletBalance(sb, adminId, "HTG_RECARGAS", balanceHtg, curHtgRecW);
+    } catch (e) {
+      console.warn(`[DingSync] Error actualizando HTG_RECARGAS admin ${adminId}:`, e);
+    }
+  }
+
+  return {
+    ok: true,
+    balanceUsd,
+    balanceHtg,
+    rateUsdToHtg,
+    message: `Saldo de DingConnect (${balanceUsd.toLocaleString("en-US", { minimumFractionDigits: 2 })} ${balRes.currency} ≈ ${balanceHtg.toLocaleString("en-US", { minimumFractionDigits: 2 })} HTG) sincronizado en la billetera de los administradores.`,
   };
 }
 

@@ -2,13 +2,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { toast } from "sonner";
 import { useServerFn } from "@tanstack/react-start";
-import { Copy, Save, Smartphone, Webhook } from "lucide-react";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Copy, RefreshCw, Save, Smartphone, Wallet, Webhook } from "lucide-react";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
-import { dingSaveCredentials, dingStatus } from "@/lib/dingconnect.functions";
+import { dingSaveCredentials, dingStatus, dingSyncBalance } from "@/lib/dingconnect.functions";
 
 function CopyField({ label, value }: { label: string; value: string }) {
   return (
@@ -49,9 +49,13 @@ const EMPTY: Record<CredKey, string> = {
 export function DingConnectPanel() {
   const status = useServerFn(dingStatus);
   const saveCreds = useServerFn(dingSaveCredentials);
+  const syncBal = useServerFn(dingSyncBalance);
   const queryClient = useQueryClient();
 
-  const { data: info } = useQuery({ queryKey: ["dingconnect_status"], queryFn: () => status() });
+  const { data: info, refetch, isFetching } = useQuery({
+    queryKey: ["dingconnect_status"],
+    queryFn: () => status(),
+  });
 
   const [creds, setCreds] = useState<Record<CredKey, string>>(EMPTY);
   const setCred = (k: CredKey, v: string) => {
@@ -61,6 +65,17 @@ export function DingConnectPanel() {
         : v.trim();
     setCreds((p) => ({ ...p, [k]: cleaned }));
   };
+
+  const syncMut = useMutation({
+    mutationFn: () => syncBal(),
+    onSuccess: (res) => {
+      toast.success(res.message);
+      void queryClient.invalidateQueries({ queryKey: ["dingconnect_status"] });
+      void queryClient.invalidateQueries({ queryKey: ["wallets"] });
+      void queryClient.invalidateQueries({ queryKey: ["admin-users-list"] });
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
 
   const saveMut = useMutation({
     mutationFn: () => {
@@ -81,7 +96,72 @@ export function DingConnectPanel() {
   const webhookUrl = `${origin}/api/public/dingconnect/webhook`;
 
   return (
-    <div className="grid gap-4 lg:grid-cols-2">
+    <div className="space-y-4">
+      <Card className="border-2 border-cyan-300 bg-gradient-to-br from-cyan-50/70 via-white to-cyan-50/20 rounded-2xl">
+        <CardHeader className="pb-3 border-b border-cyan-100">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle className="flex items-center gap-2 text-lg font-black text-cyan-950">
+                <Wallet className="size-5 text-cyan-700" />
+                Saldo API de DingConnect en Billetera Admin
+              </CardTitle>
+              <CardDescription className="text-xs text-cyan-900/80">
+                Sincroniza tu saldo real de DingConnect (USD y equivalente en HTG para recargas) hacia la billetera de los administradores.
+              </CardDescription>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isFetching}
+                onClick={() => void refetch()}
+                className="gap-1.5 h-8 text-xs font-bold"
+              >
+                <RefreshCw className={`size-3.5 ${isFetching ? "animate-spin" : ""}`} />
+                Actualizar
+              </Button>
+              <Button
+                size="sm"
+                disabled={syncMut.isPending || !info?.hasApiKey}
+                onClick={() => syncMut.mutate()}
+                className="gap-1.5 h-8 text-xs font-bold bg-cyan-700 hover:bg-cyan-800 text-white"
+              >
+                <RefreshCw className={`size-3.5 ${syncMut.isPending ? "animate-spin" : ""}`} />
+                {syncMut.isPending ? "Sincronizando..." : "Sincronizar Saldo a Admin"}
+              </Button>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="p-4 grid gap-3 sm:grid-cols-3">
+          <div className="rounded-xl border border-cyan-200 bg-white p-3.5">
+            <span className="text-[11px] font-bold uppercase text-slate-500">SALDO EN DINGCONNECT API</span>
+            <p className="mt-1 text-xl font-black text-cyan-800 font-mono">
+              {info?.balanceUsd != null
+                ? `${info.balanceUsd.toLocaleString("en-US", { minimumFractionDigits: 2 })} ${info.balanceCurrency || "USD"}`
+                : info?.hasApiKey
+                  ? "Consultando..."
+                  : "Sin configurar"}
+            </p>
+            {info?.balanceError && (
+              <p className="text-[11px] text-rose-600 mt-1">{info.balanceError}</p>
+            )}
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+            <span className="text-[11px] font-bold uppercase text-slate-500">BILLETERA ADMIN (USD)</span>
+            <p className="mt-1 text-xl font-black text-slate-900 font-mono">
+              {`${(info?.adminWalletUSD ?? 0).toLocaleString("en-US", { minimumFractionDigits: 2 })} USD`}
+            </p>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+            <span className="text-[11px] font-bold uppercase text-slate-500">BILLETERA ADMIN RECARGAS</span>
+            <p className="mt-1 text-xl font-black text-emerald-700 font-mono">
+              {`${(info?.adminTopupWalletHTG ?? 0).toLocaleString("en-US", { minimumFractionDigits: 2 })} HTG`}
+            </p>
+          </div>
+        </CardContent>
+      </Card>
+
+      <div className="grid gap-4 lg:grid-cols-2">
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -167,6 +247,7 @@ export function DingConnectPanel() {
           </p>
         </CardContent>
       </Card>
+      </div>
     </div>
   );
 }

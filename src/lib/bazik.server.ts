@@ -606,13 +606,24 @@ export async function bazikStatusInfo(client?: any, userId?: string) {
   const lastBalance = rawBalance && !isNaN(Number(rawBalance)) ? Number(rawBalance) : null;
   const lastSyncedAt = stored["BAZIK_LAST_SYNCED_AT"] || null;
 
-  // Si está autenticado, intentar consultar saldo en vivo
+  // Si está autenticado, intentar consultar saldo en vivo y sincronizarlo a las billeteras admin HTG
   let liveBalance: number | null = null;
   if (auth.ok) {
     try {
       const liveRes = await bazikFetchBalance(client);
       if (liveRes.ok) {
         liveBalance = liveRes.balance;
+        if (
+          userId &&
+          Math.abs((liveRes.balance ?? 0) - adminWalletBalance) > 0.009
+        ) {
+          await bazikSyncBalanceToAdmin({
+            userId,
+            targetBalance: liveRes.balance,
+            client,
+          });
+          adminWalletBalance = liveRes.balance;
+        }
       }
     } catch {
       // fallback to lastBalance

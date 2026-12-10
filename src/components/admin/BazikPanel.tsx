@@ -252,13 +252,17 @@ export function BazikPanel() {
               </p>
             </div>
 
-            {/* Modo operativo */}
-            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
+            {/* Billetera Admin HTG */}
+            <div className="rounded-xl border border-emerald-200 bg-white p-4 shadow-2xs">
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                MODO OPERATIVO
+                BILLETERA ADMIN (HTG)
               </span>
-              <p className="mt-1.5 text-xs text-slate-700 leading-relaxed font-medium">
-                Bazik opera de forma independiente para las entregas y no modifica los balances de las billeteras locales.
+              <p className="mt-1 text-2xl font-black text-slate-900">
+                {`${adminWalletBalance.toLocaleString("en-US", { minimumFractionDigits: 2 })} HTG`}
+              </p>
+              <p className="mt-1 text-[11px] text-slate-500 flex items-center gap-1">
+                <Wallet className="size-3" />
+                Sincronizado con el saldo API de Bazik
               </p>
             </div>
           </div>

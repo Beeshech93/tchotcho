@@ -247,12 +247,14 @@ function Resumen() {
     staleTime: 15_000,
   });
 
-  const totalHtgBalance = Math.max(
-    (wallets ?? [])
-      .filter((w) => w.currency === "HTG")
-      .reduce((sum, w) => sum + Number(w.balance || 0), 0),
-    Number(bazikInfo?.adminWalletBalance || bazikInfo?.balance || 0),
-  );
+  const totalHtgBalance =
+    bazikInfo?.balance != null
+      ? Number(bazikInfo.balance)
+      : Number(
+          bazikInfo?.adminWalletBalance ||
+            (wallets ?? []).find((w) => w.currency === "HTG")?.balance ||
+            0,
+        );
 
   return (
     <div className="space-y-4">

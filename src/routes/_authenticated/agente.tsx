@@ -1927,7 +1927,7 @@ function Agente() {
                   {topupsBalance.toLocaleString()} {agentCurrency}
                 </span>
               </div>
-              {Number(topupAmount) > 0 && Number(topupAmount) > topupsBalance ? (
+              {!isAdmin && Number(topupAmount) > 0 && Number(topupAmount) > topupsBalance ? (
                 <p className="text-rose-700 bg-rose-50 border border-rose-300 p-2.5 rounded-xl font-bold flex items-center gap-2 text-xs">
                   ⚠️ Saldo insuficiente: Tienes {topupsBalance.toLocaleString()} {agentCurrency} y esta recarga requiere {Number(topupAmount).toLocaleString()} {agentCurrency}. Sin saldo en tu billetera de recargas no puedes realizar envíos.
                 </p>

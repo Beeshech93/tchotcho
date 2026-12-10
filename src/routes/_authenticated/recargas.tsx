@@ -751,7 +751,7 @@ function Recargas() {
           </div>
 
           <div className="sm:col-span-2 min-w-0 w-full">
-            {isAgent && (
+            {!isAdmin && isAgent && (
               <div className="rounded-2xl border-2 border-cyan-300 bg-cyan-50/90 p-3.5 sm:p-4 text-xs space-y-2 mb-3 shadow-2xs min-w-0 overflow-hidden">
                 <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
                   <span className="font-black text-cyan-950 flex items-center gap-1.5 text-xs truncate">
@@ -782,7 +782,7 @@ function Recargas() {
                 (!isAdmin && !isAgent && profile?.kyc_status !== "approved") ||
                 missingRate ||
                 !providerAmountValid ||
-                (isAgent && (topupBalance <= 0 || insufficientTopupBalance))
+                (!isAdmin && isAgent && (topupBalance <= 0 || insufficientTopupBalance))
               }
               onClick={() => sendMut.mutate()}
             >
