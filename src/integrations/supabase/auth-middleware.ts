@@ -97,42 +97,19 @@ export const requireSupabaseAuth = createMiddleware({ type: "function" }).server
       }
     }
 
-    // Si aún falla (por ejemplo JWT expirado en la pestaña del navegador),
-    // decodificar el payload del token y verificar la identidad del usuario directamente en Supabase Admin
-    if (userError || !userData?.user) {
-      try {
-        const parts = token.split(".");
-        if (parts.length === 3 && parts[1]) {
-          let payloadStr = "";
-          try {
-            payloadStr = Buffer.from(parts[1], "base64url").toString("utf-8");
-          } catch {
-            let b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-            while (b64.length % 4) b64 += "=";
-            payloadStr = Buffer.from(b64, "base64").toString("utf-8");
-          }
-          const payload = JSON.parse(payloadStr);
-          const userId = payload?.sub || payload?.user_id;
-          if (userId && typeof userId === "string") {
-            const { supabaseAdmin } = await import("./client.server");
-            const { data: adminUser } = await supabaseAdmin.auth.admin.getUserById(userId);
-            if (adminUser?.user) {
-              userData = { user: adminUser.user };
-              userError = null;
-            }
-          }
-        }
-      } catch (decodeErr) {
-        console.error("[requireSupabaseAuth] Fallback decode token error:", decodeErr);
-      }
-    }
-
     if (userError || !userData?.user) {
       console.error(
         "[requireSupabaseAuth] Error validando token:",
         userError?.message ?? "Sin usuario",
       );
       throw new Error("Unauthorized: Invalid token");
+    }
+
+    if ((userData.user as any).banned_until) {
+      const until = new Date((userData.user as any).banned_until).getTime();
+      if (Number.isFinite(until) && until > Date.now()) {
+        throw new Error("Unauthorized: Account suspended");
+      }
     }
 
     if (!userData.user.id) {

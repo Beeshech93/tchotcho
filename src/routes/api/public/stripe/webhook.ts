@@ -24,6 +24,9 @@ export const Route = createFileRoute("/api/public/stripe/webhook")({
         }
 
         const raw = await request.text();
+        if (raw.length > 262_144) {
+          return new Response("Payload Too Large", { status: 413 });
+        }
 
         const { verifyStripeSignature, fetchStripeEvent, applyStripeEvent } =
           await import("@/lib/stripe.server");

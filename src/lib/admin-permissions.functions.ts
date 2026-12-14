@@ -244,6 +244,15 @@ export const setUserRoleAndPermissions = createServerFn({ method: "POST" })
       throw new Error("No tienes permisos para gestionar roles de usuarios.");
     }
 
+    // Validar formato UUID de targetUserId y rol permitido
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!uuidRe.test(String(input.targetUserId || ""))) {
+      throw new Error("ID de usuario objetivo inválido.");
+    }
+    if (!["admin", "super_agent", "agent", "client"].includes(input.role)) {
+      throw new Error("Rol solicitado no válido.");
+    }
+
     // 1. Proteger al Super Administrador: su cuenta no puede ser modificada por nadie
     if (isMasterSuperAdmin({ id: input.targetUserId })) {
       throw new Error("La cuenta del Super Administrador no puede ser modificada.");
@@ -283,6 +292,11 @@ export const setUserRoleAndPermissions = createServerFn({ method: "POST" })
       .maybeSingle();
 
     const isTargetAdmin = Boolean(targetAdminRole);
+    if (isTargetAdmin && !isCallerSuperAdmin) {
+      throw new Error(
+        "Solo el Super Administrador puede modificar o revocar permisos de otro Administrador.",
+      );
+    }
     let targetExistingTabs: AdminTabId[] = [];
     if (isTargetAdmin) {
       const { data: targetPermRow } = await supabaseAdmin
@@ -514,6 +528,21 @@ export const setUserRoleAndPermissions = createServerFn({ method: "POST" })
         // ignore
       }
     }
+
+    try {
+      const { logAndAlertSecurityEvent } = await import("@/lib/security.server");
+      await logAndAlertSecurityEvent({
+        eventType: "unauthorized_action",
+        severity: input.role === "admin" ? "critical" : "info",
+        userId: context.userId,
+        detail: {
+          action: "role_or_permissions_changed",
+          targetUserId: input.targetUserId,
+          newRole: input.role,
+          changedBy: context.userId,
+        },
+      });
+    } catch {}
 
     return { ok: true };
   });
@@ -841,15 +870,33 @@ export const adminSetUserPassword = createServerFn({ method: "POST" })
       throw new Error("No autorizado para cambiar contraseñas de usuarios.");
     }
 
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!uuidRe.test(String(data.userId || ""))) {
+      throw new Error("ID de usuario inválido.");
+    }
+
     if (isMasterSuperAdmin({ id: data.userId }) && !isMasterSuperAdmin({ id: context.userId })) {
       throw new Error("No tienes permisos para modificar la contraseña del Super Administrador.");
     }
 
-    if (!data.userId || !data.newPassword || data.newPassword.length < 8) {
-      throw new Error("La contraseña debe tener al menos 8 caracteres.");
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: targetAdminRow } = await supabaseAdmin
+      .from("user_roles")
+      .select("id")
+      .eq("user_id", data.userId)
+      .eq("role", "admin")
+      .maybeSingle();
+
+    if (targetAdminRow && !isMasterSuperAdmin({ id: context.userId })) {
+      throw new Error(
+        "Solo el Super Administrador puede restablecer la contraseña de otro Administrador.",
+      );
     }
 
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    if (!data.newPassword || data.newPassword.length < 10) {
+      throw new Error("La contraseña debe tener al menos 10 caracteres.");
+    }
+
     const { error } = await supabaseAdmin.auth.admin.updateUserById(data.userId, {
       password: data.newPassword,
       email_confirm: true,
@@ -860,20 +907,33 @@ export const adminSetUserPassword = createServerFn({ method: "POST" })
       throw new Error(error.message || "Error al actualizar contraseña.");
     }
 
+    try {
+      const { logAndAlertSecurityEvent } = await import("@/lib/security.server");
+      await logAndAlertSecurityEvent({
+        eventType: "unauthorized_action",
+        severity: "warning",
+        userId: context.userId,
+        detail: {
+          action: "admin_password_reset",
+          targetUserId: data.userId,
+          by: context.userId,
+        },
+      });
+    } catch {}
+
     return { ok: true };
   });
 
 /**
  * Pone a cero (0.00 HTG) todas las billeteras del sistema y elimina registros de sincronización previa.
- * Autorizado exclusivamente para Administradores.
+ * Autorizado exclusivamente para el Super Administrador maestro.
  */
 export const adminZeroAllWallets = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
-    const { verifyIsAdmin } = await import("@/lib/admin.server");
-    const isAdmin = await verifyIsAdmin(context);
-    if (!isAdmin) {
-      throw new Error("No autorizado para restablecer las billeteras.");
+    const email = String(context.claims?.email ?? "").toLowerCase().trim();
+    if (!isMasterSuperAdmin({ id: context.userId, email })) {
+      throw new Error("Solo el Super Administrador maestro puede restablecer todas las billeteras.");
     }
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");

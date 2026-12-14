@@ -25,6 +25,9 @@ export const Route = createFileRoute("/api/public/mercadopago/webhook")({
 
         const url = new URL(request.url);
         const raw = await request.text();
+        if (raw.length > 262_144) {
+          return new Response("Payload Too Large", { status: 413 });
+        }
 
         let body: { type?: string; action?: string; data?: { id?: string | number } } = {};
         try {

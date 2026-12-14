@@ -7,6 +7,9 @@ export const Route = createFileRoute("/api/public/bazik/payout")({
       POST: async ({ request }) => {
         const url = new URL(request.url);
         const raw = await request.text();
+        if (raw.length > 262_144) {
+          return new Response("Payload Too Large", { status: 413 });
+        }
 
         let body: Record<string, unknown> = {};
         try {

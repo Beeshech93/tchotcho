@@ -25,6 +25,9 @@ export const Route = createFileRoute("/api/public/dingconnect/webhook")({
 
         const url = new URL(request.url);
         const raw = await request.text();
+        if (raw.length > 262_144) {
+          return new Response("Payload Too Large", { status: 413 });
+        }
 
         let body: Record<string, unknown> = {};
         try {
@@ -62,10 +65,20 @@ export const Route = createFileRoute("/api/public/dingconnect/webhook")({
           return Response.json({ received: true, ignored: "sin referencia o estado" });
         }
 
+        const tid = record["TransferId"];
+        const providerRef =
+          tid && typeof tid === "object"
+            ? (tid as Record<string, unknown>)["TransferRef"]
+              ? String((tid as Record<string, unknown>)["TransferRef"])
+              : null
+            : tid != null
+              ? String(tid)
+              : null;
+
         const result = await applyDingResult({
           reference,
           state,
-          providerRef: record["TransferId"] ? String(record["TransferId"]) : null,
+          providerRef,
           detail: record["ErrorCodes"] ? JSON.stringify(record["ErrorCodes"]) : null,
         });
         if (!result.ok) console.warn("DingConnect webhook:", result.reason);

@@ -364,10 +364,9 @@ export const getAgentWallets = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input: { userId: string }) => input)
   .handler(async ({ data: input, context }) => {
-    const { verifyIsAdmin, verifyIsStaff } = await import("@/lib/admin.server");
+    const { verifyIsAdmin } = await import("@/lib/admin.server");
     const isAdmin = await verifyIsAdmin(context);
-    const isStaff = await verifyIsStaff(context);
-    if (!isAdmin && !isStaff && context.userId !== input.userId) {
+    if (!isAdmin && context.userId !== input.userId) {
       throw new Error("No autorizado");
     }
 

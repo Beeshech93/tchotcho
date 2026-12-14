@@ -103,10 +103,6 @@ export async function verifyMpSignature(opts: {
     return { ok: false, reason: "Falta MERCADOPAGO_ACCESS_TOKEN o MERCADOPAGO_WEBHOOK_SECRET" };
   }
   if (!opts.signatureHeader) {
-    if (token) {
-      // Notificación IPN sin cabecera x-signature (Mercado Pago IPN clásico)
-      return { ok: true };
-    }
     return { ok: false, reason: "Falta la cabecera x-signature" };
   }
 

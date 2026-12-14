@@ -141,19 +141,63 @@ const resetInputSchema = z.object({
   origin: z.string().optional(),
 });
 
+function resolveSafeResetBaseUrl(candidateOrigin?: string): string {
+  const defaultBase = (
+    process.env["PUBLIC_URL"] ||
+    process.env["VITE_PUBLIC_URL"] ||
+    "https://tchotcho.app"
+  ).replace(/\/$/, "");
+
+  if (!candidateOrigin) return defaultBase;
+  try {
+    const parsed = new URL(candidateOrigin);
+    const host = parsed.hostname.toLowerCase();
+    const isAllowed =
+      host === "tchotcho.app" ||
+      host === "www.tchotcho.app" ||
+      host.endsWith(".tchotcho.app") ||
+      host.endsWith(".vercel.app") ||
+      host.endsWith(".workers.dev") ||
+      host === "localhost" ||
+      host === "127.0.0.1";
+    if (!isAllowed || (parsed.protocol !== "https:" && host !== "localhost" && host !== "127.0.0.1")) {
+      return defaultBase;
+    }
+    return parsed.origin;
+  } catch {
+    return defaultBase;
+  }
+}
+
 /** Solicita el restablecimiento de contraseña vía Resend (o fallback Supabase Auth). */
 export const requestPasswordResetEmail = createServerFn({ method: "POST" })
   .validator((input: z.infer<typeof resetInputSchema>) => resetInputSchema.parse(input))
   .handler(async ({ data }) => {
     const cleanEmail = data.email.toLowerCase().trim();
+    const { getRequest } = await import("@tanstack/react-start/server");
+    const { checkRateLimit, getClientIp } = await import("@/lib/security.server");
+
+    const req = getRequest();
+    const ip = req ? getClientIp(req) : "unknown";
+    const ipRl = checkRateLimit(`pwd_reset_ip:${ip}`, {
+      maxRequests: 6,
+      windowMs: 15 * 60 * 1000,
+    });
+    const emailRl = checkRateLimit(`pwd_reset_email:${cleanEmail}`, {
+      maxRequests: 3,
+      windowMs: 15 * 60 * 1000,
+    });
+    if (!ipRl.ok || !emailRl.ok) {
+      return {
+        ok: false,
+        error:
+          "Has alcanzado el límite de solicitudes de recuperación. Por favor espera unos minutos antes de intentar de nuevo.",
+      };
+    }
+
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
-    const publicUrl =
-      data.origin ||
-      process.env["PUBLIC_URL"] ||
-      process.env["VITE_PUBLIC_URL"] ||
-      "https://tchotcho.app";
-    const cleanPublicUrl = publicUrl.replace(/\/$/, "");
+    const cleanPublicUrl = resolveSafeResetBaseUrl(data.origin);
     const redirectUrl = `${cleanPublicUrl}/restablecer-password`;
 
     try {

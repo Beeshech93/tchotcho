@@ -485,7 +485,7 @@ function UsersPanel() {
   } = useQuery({
     queryKey: ["admin-users-list"],
     queryFn: async () => {
-      // 1. Probar función de servidor getAdminUsersList (autoritativa y completa con roles y metadatos)
+      // 1. Función de servidor autoritativa getAdminUsersList (protegida por requireSupabaseAuth + verifyIsAdmin)
       try {
         const sRes = await fetchUsers();
         if (sRes?.users && sRes.users.length > 0) {
@@ -495,36 +495,7 @@ function UsersPanel() {
         console.warn("ServerFn failed:", e);
       }
 
-      // 2. Probar RPC admin_get_all_users directo desde el cliente Supabase
-      try {
-        const { data: rpcRows, error: rpcErr } = await (supabase as any).rpc("admin_get_all_users");
-        if (!rpcErr && Array.isArray(rpcRows) && rpcRows.length > 0) {
-          return {
-            users: rpcRows.map((u: any) => {
-              const uCur = getCurrencyFromPhone(u.phone, u.country);
-              return {
-                id: u.id,
-                email: u.email || null,
-                full_name: u.full_name || (u.email ? u.email.split("@")[0] : "Usuario"),
-                phone: u.phone || null,
-                country: u.country || "HT",
-                language: u.language || "es",
-                kyc_status: u.kyc_status || "none",
-                created_at: u.created_at,
-                roles: Array.isArray(u.roles) && u.roles.length > 0 ? u.roles : ["client"],
-                currency: uCur,
-                balanceCurrency: uCur,
-                balanceHTG: Number(u.wallet_balance_htg ?? u.balance_htg ?? u.balanceHTG ?? 0),
-                balanceTopupsHTG: Number(u.wallet_balance_topups ?? u.balanceTopupsHTG ?? 0),
-              };
-            }),
-          };
-        }
-      } catch (e) {
-        console.warn("Client RPC failed:", e);
-      }
-
-      // 3. Consulta de respaldo a profiles, user_roles y wallets del cliente
+      // 2. Consulta de respaldo a profiles, user_roles y wallets del cliente (bajo RLS estricta)
       try {
         const [{ data: pList }, { data: rList }, { data: wList }] = await Promise.all([
           supabase.from("profiles").select("*").order("created_at", { ascending: false }),

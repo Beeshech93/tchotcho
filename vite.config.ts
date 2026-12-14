@@ -65,6 +65,22 @@ export default defineConfig({
             "Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload",
             "Cross-Origin-Opener-Policy": "same-origin-allow-popups",
             "Cross-Origin-Resource-Policy": "same-origin",
+            "X-Permitted-Cross-Domain-Policies": "none",
+            "X-DNS-Prefetch-Control": "off",
+            "Content-Security-Policy":
+              "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self' https://*.stripe.com https://*.mercadopago.com https://*.mercadopago.com.mx https://*.mercadolibre.com;",
+          },
+        },
+        "/api/**": {
+          headers: {
+            "Cache-Control": "no-store, no-cache, must-revalidate, private",
+            Pragma: "no-cache",
+          },
+        },
+        "/_serverFn/**": {
+          headers: {
+            "Cache-Control": "no-store, no-cache, must-revalidate, private",
+            Pragma: "no-cache",
           },
         },
       },

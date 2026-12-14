@@ -86,15 +86,15 @@ export async function verifyIsStaff(context: Ctx): Promise<boolean> {
       }
     }
 
-    // Respaldo: metadata autorizada al crear el agente desde Admin / Super Agente
+    // Solo confiamos en app_metadata (firmado y no editable por el cliente),
+    // nunca en user_metadata editable desde el navegador.
     const { data: authData } = await supabaseAdmin.auth.admin.getUserById(context.userId);
-    const meta = (authData?.user?.user_metadata ?? {}) as Record<string, any>;
+    const appMeta = (authData?.user?.app_metadata ?? {}) as Record<string, any>;
     if (
-      meta["role"] === "agent" ||
-      meta["role"] === "super_agent" ||
-      meta["role"] === "admin" ||
-      meta["is_super_agent"] === true ||
-      Boolean(meta["parent_super_agent_id"])
+      appMeta["role"] === "agent" ||
+      appMeta["role"] === "super_agent" ||
+      appMeta["role"] === "admin" ||
+      appMeta["is_super_agent"] === true
     ) {
       return true;
     }
