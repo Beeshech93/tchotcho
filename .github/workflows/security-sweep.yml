@@ -1,0 +1,113 @@
+name: Security Sweep Every 30 Minutes
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security-sweep:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Trigger App Security Sweep Endpoint (if configured)
+        if: ${{ secrets.SECURITY_SWEEP_URL != '' && secrets.SECURITY_SWEEP_SECRET != '' }}
+        env:
+          SWEEP_URL: ${{ secrets.SECURITY_SWEEP_URL }}
+          SWEEP_SECRET: ${{ secrets.SECURITY_SWEEP_SECRET }}
+        run: |
+          curl --fail --show-error --silent \
+            -X POST \
+            -H "Authorization: Bearer ${SWEEP_SECRET}" \
+            "${SWEEP_URL}"
+
+      - name: Run Direct Supabase Security Sweep (if service role secret is configured)
+        if: ${{ secrets.SUPABASE_URL != '' && secrets.SUPABASE_SERVICE_ROLE_KEY != '' }}
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          npm install --no-save @supabase/supabase-js
+          node -e '
+            const { createClient } = require("@supabase/supabase-js");
+            const sb = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
+              auth: { autoRefreshToken: false, persistSession: false },
+            });
+            const BLOCKED = new Set([
+              "example.com","example.org","example.net","test.com","test.org","test.net",
+              "teste.com","prueba.com","fake.com","fakeemail.com","invalid.com","localhost",
+              "euploading.com","mailhook.dev","zq7k2m9x.com","mailinator.com","yopmail.com",
+              "guerrillamail.com","sharklasers.com","tempmail.com","temp-mail.org","10minutemail.com",
+              "trashmail.com","throwaway.email","fakeinbox.com","getnada.com","maildrop.cc"
+            ]);
+            const MASTER_ADMIN_EMAIL = "charlesagency4@gmail.com";
+            const MASTER_ADMIN_ID = "cca63804-b4c1-4221-bbd3-82258545f228";
+            (async () => {
+              const { data: roles } = await sb.from("user_roles").select("user_id, role");
+              const adminIds = new Set((roles || []).filter(r => r.role === "admin" || r.role === "super_admin").map(r => r.user_id));
+              const { data: uRes } = await sb.auth.admin.listUsers({ perPage: 1000 });
+              const users = uRes?.users || [];
+              const badIds = new Set();
+
+              const { data: badTransfers } = await sb.from("transfers").select("id, user_id, amount_send, amount_receive, total_send, status, note");
+              const delTIds = [];
+              for (const t of badTransfers || []) {
+                const s = Number(t.amount_send || 0), r = Number(t.amount_receive || 0), tot = Number(t.total_send || 0);
+                const note = String(t.note || "").toLowerCase();
+                if (s <= 0 || r < 0 || tot < 0 || ((t.status === "paid" || t.status === "completed") && s >= 50000 && r <= 5) || note.includes("rls-verify")) {
+                  delTIds.push(t.id);
+                  if (t.user_id) badIds.add(t.user_id);
+                }
+              }
+              if (delTIds.length) {
+                await sb.from("transfer_events").delete().in("transfer_id", delTIds);
+                await sb.from("transfers").delete().in("id", delTIds);
+              }
+
+              const { data: badKycs } = await sb.from("kyc_submissions").select("id, user_id, status, reviewed_by, document_photo_path");
+              const delKIds = [];
+              for (const k of badKycs || []) {
+                if (k.status === "approved" && (!k.reviewed_by || k.reviewed_by === k.user_id || !k.document_photo_path)) {
+                  delKIds.push(k.id);
+                  if (k.user_id) badIds.add(k.user_id);
+                }
+              }
+              if (delKIds.length) await sb.from("kyc_submissions").delete().in("id", delKIds);
+
+              for (const u of users) {
+                const email = String(u.email || "").toLowerCase().trim();
+                if (u.id === MASTER_ADMIN_ID || email === MASTER_ADMIN_EMAIL || adminIds.has(u.id)) continue;
+                const domain = email.split("@")[1] || "";
+                const tld = domain.split(".").pop() || "";
+                const isBlockedDomain = BLOCKED.has(domain) || ["test","example","invalid","localhost","local","internal"].includes(tld);
+                const meta = u.user_metadata || {};
+                if (isBlockedDomain || meta.is_admin === true || meta.admin === true || badIds.has(u.id)) {
+                  const { data: uT } = await sb.from("transfers").select("id").eq("user_id", u.id);
+                  const uTIds = (uT || []).map(x => x.id);
+                  if (uTIds.length) {
+                    await sb.from("transfer_events").delete().in("transfer_id", uTIds);
+                    await sb.from("transfers").delete().in("id", uTIds);
+                  }
+                  await sb.from("topups").delete().eq("user_id", u.id);
+                  await sb.from("kyc_submissions").delete().eq("user_id", u.id);
+                  await sb.from("wallet_transactions").delete().eq("user_id", u.id);
+                  await sb.from("wallets").delete().eq("user_id", u.id);
+                  await sb.from("notifications").delete().eq("user_id", u.id);
+                  await sb.from("user_roles").delete().eq("user_id", u.id);
+                  await sb.from("profiles").delete().eq("id", u.id);
+                  await sb.auth.admin.deleteUser(u.id);
+                  console.log("Purged suspicious user:", u.id, email);
+                }
+              }
+            })();
+          '

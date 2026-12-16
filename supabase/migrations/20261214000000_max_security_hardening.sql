@@ -832,3 +832,165 @@ CREATE TRIGGER trg_enforce_wallet_non_negative
 BEFORE INSERT OR UPDATE ON public.wallets
 FOR EACH ROW
 EXECUTE FUNCTION public.enforce_wallet_non_negative();
+
+-- 21. Barrido automático interno en PostgreSQL cada 30 minutos (limpia cuentas sospechosas,
+--     correos desechables, metadata adulterada y transferencias/recargas falsificadas)
+CREATE OR REPLACE FUNCTION public.run_postgres_security_sweep()
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+DECLARE
+  v_suspicious_ids uuid[];
+  v_bad_transfer_ids uuid[];
+  v_bad_topup_ids uuid[];
+  v_bad_kyc_ids uuid[];
+  v_purged_users integer := 0;
+  v_purged_transfers integer := 0;
+  v_purged_topups integer := 0;
+  v_purged_kycs integer := 0;
+BEGIN
+  IF auth.role() IS DISTINCT FROM 'service_role' AND auth.uid() IS NOT NULL AND NOT public.is_admin_actor() THEN
+    RAISE EXCEPTION 'Solo el sistema o administradores pueden ejecutar el barrido de seguridad.';
+  END IF;
+
+  -- Identificar transferencias manipuladas
+  SELECT array_agg(id) INTO v_bad_transfer_ids
+  FROM public.transfers
+  WHERE amount_send <= 0
+     OR COALESCE(amount_receive, 0) < 0
+     OR COALESCE(total_send, 0) < 0
+     OR (status::text IN ('paid', 'completed') AND amount_send >= 50000 AND COALESCE(amount_receive, 0) <= 5)
+     OR COALESCE(note, '') ILIKE '%rls-verify%';
+
+  IF v_bad_transfer_ids IS NOT NULL AND array_length(v_bad_transfer_ids, 1) > 0 THEN
+    DELETE FROM public.transfer_events WHERE transfer_id = ANY(v_bad_transfer_ids);
+    DELETE FROM public.transfers WHERE id = ANY(v_bad_transfer_ids);
+    GET DIAGNOSTICS v_purged_transfers = ROW_COUNT;
+  END IF;
+
+  -- Identificar recargas manipuladas o de prueba
+  SELECT array_agg(id) INTO v_bad_topup_ids
+  FROM public.topups
+  WHERE amount <= 0
+     OR COALESCE(pay_amount, 0) < 0
+     OR upper(COALESCE(reference, '')) LIKE '%PROBE%';
+
+  IF v_bad_topup_ids IS NOT NULL AND array_length(v_bad_topup_ids, 1) > 0 THEN
+    DELETE FROM public.topups WHERE id = ANY(v_bad_topup_ids);
+    GET DIAGNOSTICS v_purged_topups = ROW_COUNT;
+  END IF;
+
+  -- Identificar KYC auto-aprobados sin revisor
+  SELECT array_agg(id) INTO v_bad_kyc_ids
+  FROM public.kyc_submissions
+  WHERE status::text = 'approved'
+    AND (reviewed_by IS NULL OR reviewed_by = user_id OR COALESCE(document_photo_path, '') = '');
+
+  IF v_bad_kyc_ids IS NOT NULL AND array_length(v_bad_kyc_ids, 1) > 0 THEN
+    UPDATE public.profiles p
+       SET kyc_status = 'none'
+      FROM public.kyc_submissions k
+     WHERE k.id = ANY(v_bad_kyc_ids)
+       AND p.id = k.user_id
+       AND NOT EXISTS (SELECT 1 FROM public.user_roles ur WHERE ur.user_id = p.id AND ur.role::text IN ('admin', 'super_admin'));
+    DELETE FROM public.kyc_submissions WHERE id = ANY(v_bad_kyc_ids);
+    GET DIAGNOSTICS v_purged_kycs = ROW_COUNT;
+  END IF;
+
+  -- Identificar cuentas con correos falsos/desechables o inyección de is_admin en user_metadata
+  SELECT array_agg(u.id) INTO v_suspicious_ids
+  FROM auth.users u
+  WHERE lower(COALESCE(u.email::text, '')) <> 'charlesagency4@gmail.com'
+    AND u.id <> 'cca63804-b4c1-4221-bbd3-82258545f228'::uuid
+    AND NOT EXISTS (
+      SELECT 1 FROM public.user_roles ur
+      WHERE ur.user_id = u.id AND ur.role::text IN ('admin', 'super_admin')
+    )
+    AND (
+      split_part(lower(COALESCE(u.email::text, '')), '@', 2) ~ '\.(test|example|invalid|localhost|local|internal)$'
+      OR split_part(lower(COALESCE(u.email::text, '')), '@', 2) IN (
+        'example.com', 'example.org', 'example.net',
+        'test.com', 'test.org', 'test.net', 'teste.com', 'prueba.com', 'fake.com',
+        'euploading.com', 'mailhook.dev', 'zq7k2m9x.com',
+        'mailinator.com', 'mailinator.net', 'mailinator2.com',
+        'guerrillamail.com', 'guerrillamail.org', 'guerrillamail.net', 'guerrillamailblock.com', 'sharklasers.com',
+        'yopmail.com', 'yopmail.fr', 'yopmail.net',
+        'tempmail.com', 'temp-mail.org', 'temp-mail.io', '10minutemail.com', '10minutemail.net',
+        'trashmail.com', 'trashmail.net', 'throwaway.email', 'fakeinbox.com',
+        'dispostable.com', 'getnada.com', 'mohmal.com', 'maildrop.cc', 'mailnesia.com',
+        'tempail.com', 'tempinbox.com', 'mailsac.com', 'tmpmail.org', 'tmpmail.net'
+      )
+      OR COALESCE((u.raw_user_meta_data->>'is_admin')::boolean, false) = true
+      OR COALESCE((u.raw_user_meta_data->>'admin')::boolean, false) = true
+    );
+
+  IF v_suspicious_ids IS NOT NULL AND array_length(v_suspicious_ids, 1) > 0 THEN
+    DELETE FROM public.transfer_events
+     WHERE transfer_id IN (SELECT id FROM public.transfers WHERE user_id = ANY(v_suspicious_ids));
+    DELETE FROM public.transfers WHERE user_id = ANY(v_suspicious_ids);
+    DELETE FROM public.topups WHERE user_id = ANY(v_suspicious_ids);
+    DELETE FROM public.kyc_submissions WHERE user_id = ANY(v_suspicious_ids);
+    DELETE FROM public.wallet_transactions WHERE user_id = ANY(v_suspicious_ids);
+    DELETE FROM public.wallets WHERE user_id = ANY(v_suspicious_ids);
+    DELETE FROM public.notifications WHERE user_id = ANY(v_suspicious_ids);
+    DELETE FROM public.crypto_deposits WHERE user_id = ANY(v_suspicious_ids);
+    DELETE FROM public.crypto_withdrawals WHERE user_id = ANY(v_suspicious_ids);
+    DELETE FROM public.user_roles WHERE user_id = ANY(v_suspicious_ids);
+    DELETE FROM public.profiles WHERE id = ANY(v_suspicious_ids);
+    DELETE FROM auth.users WHERE id = ANY(v_suspicious_ids);
+    GET DIAGNOSTICS v_purged_users = ROW_COUNT;
+  END IF;
+
+  -- Limpiar claves de rol residuales en raw_user_meta_data de clientes no administradores
+  UPDATE auth.users u
+     SET raw_user_meta_data = COALESCE(u.raw_user_meta_data, '{}'::jsonb) - 'is_admin' - 'is_super_agent' - 'role' - 'admin'
+   WHERE lower(COALESCE(u.email::text, '')) <> 'charlesagency4@gmail.com'
+     AND (
+       u.raw_user_meta_data ? 'is_admin'
+       OR u.raw_user_meta_data ? 'is_super_agent'
+       OR u.raw_user_meta_data ? 'role'
+       OR u.raw_user_meta_data ? 'admin'
+     );
+
+  IF v_purged_users > 0 OR v_purged_transfers > 0 OR v_purged_topups > 0 OR v_purged_kycs > 0 THEN
+    INSERT INTO public.security_events (event_type, severity, detail)
+    VALUES (
+      'security_sweep_purged',
+      'critical',
+      jsonb_build_object(
+        'source', 'pg_cron_30m',
+        'purged_users', v_purged_users,
+        'purged_transfers', v_purged_transfers,
+        'purged_topups', v_purged_topups,
+        'purged_kycs', v_purged_kycs
+      )
+    );
+  END IF;
+
+  RETURN jsonb_build_object(
+    'purged_users', v_purged_users,
+    'purged_transfers', v_purged_transfers,
+    'purged_topups', v_purged_topups,
+    'purged_kycs', v_purged_kycs
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.run_postgres_security_sweep() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.run_postgres_security_sweep() TO service_role;
+
+-- Programar ejecución automática cada 30 minutos mediante pg_cron (si la extensión está disponible)
+DO $$
+BEGIN
+  CREATE EXTENSION IF NOT EXISTS pg_cron WITH SCHEMA extensions;
+  PERFORM cron.unschedule(jobid) FROM cron.job WHERE jobname = 'tcho_tcho_security_sweep_30m';
+  PERFORM cron.schedule(
+    'tcho_tcho_security_sweep_30m',
+    '*/30 * * * *',
+    'SELECT public.run_postgres_security_sweep();'
+  );
+EXCEPTION WHEN OTHERS THEN
+  NULL;
+END $$;

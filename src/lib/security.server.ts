@@ -8,7 +8,8 @@ export type SecurityEventType =
   | "webhook_not_configured"
   | "rate_limit_exceeded"
   | "kyc_self_approve_attempt"
-  | "unauthorized_action";
+  | "unauthorized_action"
+  | "security_sweep_purged";
 
 /** Comparación en tiempo constante para evitar ataques de temporización (timing attacks). */
 export function timingSafeStringEqual(a: string, b: string): boolean {

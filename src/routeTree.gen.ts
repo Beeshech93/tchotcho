@@ -48,6 +48,7 @@ import { Route as ApiPublicBazikPayoutRouteImport } from './routes/api/public/ba
 import { Route as ApiPublicDingconnectWebhookRouteImport } from './routes/api/public/dingconnect/webhook'
 import { Route as ApiPublicMercadopagoWebhookRouteImport } from './routes/api/public/mercadopago/webhook'
 import { Route as ApiPublicSecurityAlertRouteImport } from './routes/api/public/security/alert'
+import { Route as ApiPublicSecuritySweepRouteImport } from './routes/api/public/security/sweep'
 import { Route as ApiPublicStripeWebhookRouteImport } from './routes/api/public/stripe/webhook'
 
 const IndexRoute = IndexRouteImport.update({
@@ -247,6 +248,11 @@ const ApiPublicSecurityAlertRoute = ApiPublicSecurityAlertRouteImport.update({
   path: '/api/public/security/alert',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiPublicSecuritySweepRoute = ApiPublicSecuritySweepRouteImport.update({
+  id: '/api/public/security/sweep',
+  path: '/api/public/security/sweep',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiPublicStripeWebhookRoute = ApiPublicStripeWebhookRouteImport.update({
   id: '/api/public/stripe/webhook',
   path: '/api/public/stripe/webhook',
@@ -292,6 +298,7 @@ export interface FileRoutesByFullPath {
   '/api/public/dingconnect/webhook': typeof ApiPublicDingconnectWebhookRoute
   '/api/public/mercadopago/webhook': typeof ApiPublicMercadopagoWebhookRoute
   '/api/public/security/alert': typeof ApiPublicSecurityAlertRoute
+  '/api/public/security/sweep': typeof ApiPublicSecuritySweepRoute
   '/api/public/stripe/webhook': typeof ApiPublicStripeWebhookRoute
 }
 export interface FileRoutesByTo {
@@ -333,6 +340,7 @@ export interface FileRoutesByTo {
   '/api/public/dingconnect/webhook': typeof ApiPublicDingconnectWebhookRoute
   '/api/public/mercadopago/webhook': typeof ApiPublicMercadopagoWebhookRoute
   '/api/public/security/alert': typeof ApiPublicSecurityAlertRoute
+  '/api/public/security/sweep': typeof ApiPublicSecuritySweepRoute
   '/api/public/stripe/webhook': typeof ApiPublicStripeWebhookRoute
 }
 export interface FileRoutesById {
@@ -376,6 +384,7 @@ export interface FileRoutesById {
   '/api/public/dingconnect/webhook': typeof ApiPublicDingconnectWebhookRoute
   '/api/public/mercadopago/webhook': typeof ApiPublicMercadopagoWebhookRoute
   '/api/public/security/alert': typeof ApiPublicSecurityAlertRoute
+  '/api/public/security/sweep': typeof ApiPublicSecuritySweepRoute
   '/api/public/stripe/webhook': typeof ApiPublicStripeWebhookRoute
 }
 export interface FileRouteTypes {
@@ -419,6 +428,7 @@ export interface FileRouteTypes {
     | '/api/public/dingconnect/webhook'
     | '/api/public/mercadopago/webhook'
     | '/api/public/security/alert'
+    | '/api/public/security/sweep'
     | '/api/public/stripe/webhook'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -460,6 +470,7 @@ export interface FileRouteTypes {
     | '/api/public/dingconnect/webhook'
     | '/api/public/mercadopago/webhook'
     | '/api/public/security/alert'
+    | '/api/public/security/sweep'
     | '/api/public/stripe/webhook'
   id:
     | '__root__'
@@ -502,6 +513,7 @@ export interface FileRouteTypes {
     | '/api/public/dingconnect/webhook'
     | '/api/public/mercadopago/webhook'
     | '/api/public/security/alert'
+    | '/api/public/security/sweep'
     | '/api/public/stripe/webhook'
   fileRoutesById: FileRoutesById
 }
@@ -535,6 +547,7 @@ export interface RootRouteChildren {
   ApiPublicDingconnectWebhookRoute: typeof ApiPublicDingconnectWebhookRoute
   ApiPublicMercadopagoWebhookRoute: typeof ApiPublicMercadopagoWebhookRoute
   ApiPublicSecurityAlertRoute: typeof ApiPublicSecurityAlertRoute
+  ApiPublicSecuritySweepRoute: typeof ApiPublicSecuritySweepRoute
   ApiPublicStripeWebhookRoute: typeof ApiPublicStripeWebhookRoute
 }
 
@@ -813,6 +826,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiPublicSecurityAlertRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/public/security/sweep': {
+      id: '/api/public/security/sweep'
+      path: '/api/public/security/sweep'
+      fullPath: '/api/public/security/sweep'
+      preLoaderRoute: typeof ApiPublicSecuritySweepRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/public/stripe/webhook': {
       id: '/api/public/stripe/webhook'
       path: '/api/public/stripe/webhook'
@@ -882,6 +902,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiPublicDingconnectWebhookRoute: ApiPublicDingconnectWebhookRoute,
   ApiPublicMercadopagoWebhookRoute: ApiPublicMercadopagoWebhookRoute,
   ApiPublicSecurityAlertRoute: ApiPublicSecurityAlertRoute,
+  ApiPublicSecuritySweepRoute: ApiPublicSecuritySweepRoute,
   ApiPublicStripeWebhookRoute: ApiPublicStripeWebhookRoute,
 }
 export const routeTree = rootRouteImport
