@@ -67,7 +67,7 @@ BEFORE INSERT OR UPDATE ON auth.users
 FOR EACH ROW
 EXECUTE FUNCTION public.block_fake_test_emails();
 
--- 2. Bucket de documentos KYC completamente PRIVADO
+-- 2. Bucket de documentos KYC completamente PRIVADO y políticas de Storage estrictas
 UPDATE storage.buckets
 SET
   public = false,
@@ -75,8 +75,35 @@ SET
   allowed_mime_types = ARRAY['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'application/pdf']
 WHERE id = 'kyc-documents';
 
+DROP POLICY IF EXISTS "kyc_docs_insert_own" ON storage.objects;
+DROP POLICY IF EXISTS "kyc_docs_select_own_or_staff" ON storage.objects;
+DROP POLICY IF EXISTS "kyc_documents_select_staff" ON storage.objects;
+DROP POLICY IF EXISTS "kyc_docs_select_own_or_admin" ON storage.objects;
+CREATE POLICY "kyc_docs_insert_own" ON storage.objects
+FOR INSERT TO authenticated
+WITH CHECK (
+  bucket_id = 'kyc-documents'
+  AND (storage.foldername(name))[1] = auth.uid()::text
+);
+CREATE POLICY "kyc_docs_select_own_or_admin" ON storage.objects
+FOR SELECT TO authenticated
+USING (
+  bucket_id = 'kyc-documents'
+  AND (
+    (storage.foldername(name))[1] = auth.uid()::text
+    OR EXISTS (
+      SELECT 1 FROM public.user_roles ur
+      WHERE ur.user_id = auth.uid() AND ur.role::text IN ('admin', 'super_admin')
+    )
+  )
+);
+
 -- 3. Cerrar admin_get_all_users() y funciones administrativas (quitar acceso anon y auth.uid() IS NULL)
-REVOKE ALL ON FUNCTION public.admin_get_all_users() FROM PUBLIC, anon, authenticated;
+DO $$
+BEGIN
+  REVOKE ALL ON FUNCTION public.admin_get_all_users() FROM PUBLIC, anon, authenticated;
+EXCEPTION WHEN undefined_function THEN NULL;
+END $$;
 
 CREATE OR REPLACE FUNCTION public.admin_get_all_users()
 RETURNS TABLE (
@@ -139,14 +166,25 @@ $$;
 
 GRANT EXECUTE ON FUNCTION public.admin_get_all_users() TO service_role;
 
--- 4. Restringir RPCs de credenciales y sincronización exclusivamente a service_role
-REVOKE ALL ON FUNCTION public.get_integration_credentials(text[]) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.set_integration_credential(text, text, uuid) FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON FUNCTION public.sync_admin_bazik_wallet(uuid, numeric, text) FROM PUBLIC, anon, authenticated;
-
-GRANT EXECUTE ON FUNCTION public.get_integration_credentials(text[]) TO service_role;
-GRANT EXECUTE ON FUNCTION public.set_integration_credential(text, text, uuid) TO service_role;
-GRANT EXECUTE ON FUNCTION public.sync_admin_bazik_wallet(uuid, numeric, text) TO service_role;
+-- 4. Restringir RPCs opcionales de credenciales y sincronización exclusivamente a service_role (tolerante si no existen)
+DO $$
+DECLARE
+  fn_sig text;
+  cred_sigs text[] := ARRAY[
+    'public.get_integration_credentials(text[])',
+    'public.set_integration_credential(text, text, uuid)',
+    'public.sync_admin_bazik_wallet(uuid, numeric, text)'
+  ];
+BEGIN
+  FOREACH fn_sig IN ARRAY cred_sigs LOOP
+    BEGIN
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, anon, authenticated', fn_sig);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', fn_sig);
+    EXCEPTION WHEN undefined_function OR undefined_object THEN
+      NULL;
+    END;
+  END LOOP;
+END $$;
 
 -- 5. PROFILES: impedir auto-aprobación o alteración de kyc_status desde clientes
 CREATE OR REPLACE FUNCTION public.prevent_client_kyc_tamper()
@@ -677,3 +715,120 @@ CREATE TRIGGER trg_guard_user_roles_mutations
 BEFORE INSERT OR UPDATE OR DELETE ON public.user_roles
 FOR EACH ROW
 EXECUTE FUNCTION public.guard_user_roles_mutations();
+
+-- 19. Función atómica claim_bazik_payout y bloqueo total de escrituras financieras directas desde clientes en TRANSFERS / TOPUPS / WALLETS
+CREATE OR REPLACE FUNCTION public.claim_bazik_payout(_transfer_id uuid, _from_status text)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_id uuid;
+BEGIN
+  IF auth.role() IS DISTINCT FROM 'service_role' AND NOT public.is_admin_actor() THEN
+    RAISE EXCEPTION 'Solo el servidor o administradores pueden procesar payouts.';
+  END IF;
+
+  UPDATE public.transfers
+     SET status = 'processing',
+         updated_at = now()
+   WHERE id = _transfer_id
+     AND status::text = _from_status
+  RETURNING id INTO v_id;
+
+  RETURN v_id IS NOT NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.claim_bazik_payout(uuid, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_bazik_payout(uuid, text) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.enforce_transfer_integrity()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF auth.role() IS DISTINCT FROM 'service_role' AND NOT public.is_admin_actor() THEN
+    INSERT INTO public.security_events (event_type, severity, user_id, detail)
+    VALUES (
+      'unauthorized_action',
+      'critical',
+      auth.uid(),
+      jsonb_build_object('table', 'transfers', 'op', TG_OP)
+    );
+    RAISE EXCEPTION 'No autorizado: las transferencias solo se gestionan desde el servidor.';
+  END IF;
+
+  IF TG_OP IN ('INSERT', 'UPDATE') THEN
+    IF NEW.amount_send IS NULL OR NEW.amount_send <= 0 OR COALESCE(NEW.amount_receive, 0) < 0 OR COALESCE(NEW.total_send, 0) < 0 THEN
+      RAISE EXCEPTION 'Montos inválidos en transferencia.';
+    END IF;
+  END IF;
+
+  RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_enforce_transfer_integrity ON public.transfers;
+CREATE TRIGGER trg_enforce_transfer_integrity
+BEFORE INSERT OR UPDATE ON public.transfers
+FOR EACH ROW
+EXECUTE FUNCTION public.enforce_transfer_integrity();
+
+CREATE OR REPLACE FUNCTION public.enforce_topup_integrity()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF auth.role() IS DISTINCT FROM 'service_role' AND NOT public.is_admin_actor() THEN
+    INSERT INTO public.security_events (event_type, severity, user_id, detail)
+    VALUES (
+      'unauthorized_action',
+      'critical',
+      auth.uid(),
+      jsonb_build_object('table', 'topups', 'op', TG_OP)
+    );
+    RAISE EXCEPTION 'No autorizado: las recargas solo se gestionan desde el servidor.';
+  END IF;
+
+  IF TG_OP IN ('INSERT', 'UPDATE') THEN
+    IF NEW.amount IS NULL OR NEW.amount <= 0 OR COALESCE(NEW.pay_amount, 0) < 0 THEN
+      RAISE EXCEPTION 'Monto inválido en recarga.';
+    END IF;
+  END IF;
+
+  RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_enforce_topup_integrity ON public.topups;
+CREATE TRIGGER trg_enforce_topup_integrity
+BEFORE INSERT OR UPDATE ON public.topups
+FOR EACH ROW
+EXECUTE FUNCTION public.enforce_topup_integrity();
+
+-- 20. Impedir saldos negativos en billeteras
+CREATE OR REPLACE FUNCTION public.enforce_wallet_non_negative()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF NEW.balance IS NULL OR NEW.balance < 0 THEN
+    RAISE EXCEPTION 'El saldo de la billetera no puede ser negativo.';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_enforce_wallet_non_negative ON public.wallets;
+CREATE TRIGGER trg_enforce_wallet_non_negative
+BEFORE INSERT OR UPDATE ON public.wallets
+FOR EACH ROW
+EXECUTE FUNCTION public.enforce_wallet_non_negative();

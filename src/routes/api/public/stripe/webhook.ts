@@ -53,9 +53,19 @@ export const Route = createFileRoute("/api/public/stripe/webhook")({
         }
         if (!body.id) return Response.json({ received: true, ignored: "sin id de evento" });
 
-        // Reconsulta en Stripe; si no hay clave secreta, usa el cuerpo ya verificado por firma.
+        // Reconsulta obligatoria en la API de Stripe cuando no hubo firma HMAC verificada.
+        const liveEvent = await fetchStripeEvent(body.id);
+        if (!verified.verifiedByHmac && !liveEvent) {
+          await logAndAlertSecurityEvent({
+            eventType: "webhook_invalid_signature",
+            severity: "critical",
+            detail: { webhook: "stripe", reason: "unverified_event_lookup_failed", eventId: body.id, ip },
+          });
+          return new Response("Unverified webhook event", { status: 401 });
+        }
+
         const event =
-          (await fetchStripeEvent(body.id)) ??
+          liveEvent ??
           ({
             id: body.id,
             type: body.type ?? "",

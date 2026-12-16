@@ -203,7 +203,7 @@ export async function applyMpPayment(payment: MpPayment) {
   const { data: transfer } = await supabaseAdmin
     .from("transfers")
     .select(
-      "id, user_id, status, reference, delivery_method, recipient_phone, recipient_name, amount_receive, receive_currency",
+      "id, user_id, status, reference, delivery_method, recipient_phone, recipient_name, amount_receive, receive_currency, total_send, send_currency",
     )
     .eq("reference", ref)
     .maybeSingle();
@@ -214,13 +214,44 @@ export async function applyMpPayment(payment: MpPayment) {
     return { ok: true, unchanged: true, transferId: transfer.id };
   }
 
-  const { error } = await supabaseAdmin
+  // Verificar que el monto real pagado en Mercado Pago cubra el total del envío
+  if (next === "paid") {
+    const paidAmount = Number(payment.transaction_amount ?? 0);
+    const expectedTotal = Number(transfer.total_send ?? 0);
+    if (paidAmount > 0 && expectedTotal > 0 && paidAmount + 0.01 < expectedTotal) {
+      return {
+        ok: false,
+        reason: `Monto pagado insuficiente (${paidAmount} vs ${expectedTotal})`,
+      };
+    }
+    if (
+      payment.currency_id &&
+      transfer.send_currency &&
+      payment.currency_id.toUpperCase() !== String(transfer.send_currency).toUpperCase()
+    ) {
+      return {
+        ok: false,
+        reason: `Moneda no coincide (${payment.currency_id} vs ${transfer.send_currency})`,
+      };
+    }
+  }
+
+  const shouldAutoPayout =
+    next === "paid" &&
+    (transfer.delivery_method === "moncash" || transfer.delivery_method === "natcash");
+  const { data: claimedRow, error } = await supabaseAdmin
     .from("transfers")
-    .update({ status: next })
-    .eq("id", transfer.id);
+    .update({ status: shouldAutoPayout ? "processing" : next, updated_at: new Date().toISOString() })
+    .eq("id", transfer.id)
+    .in("status", ["awaiting_payment", "created", "cancelled"])
+    .select("id")
+    .maybeSingle();
   if (error) {
     console.error("Mercado Pago: no se pudo actualizar el envío", error);
     return { ok: false, reason: error.message };
+  }
+  if (!claimedRow) {
+    return { ok: true, unchanged: true, transferId: transfer.id };
   }
 
   const text = STATUS_TEXT[next];

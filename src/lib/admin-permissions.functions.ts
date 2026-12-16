@@ -149,6 +149,52 @@ export const getMyPermissions = createServerFn({ method: "GET" })
   });
 
 /**
+ * Obtiene los roles verificados en servidor del usuario autenticado
+ * (sin exponer integration_credentials al navegador).
+ */
+export const getMyServerRoles = createServerFn({ method: "GET" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }): Promise<{ roles: string[]; isSuperAgent: boolean }> => {
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const roleSet = new Set<string>();
+
+    const email = String(context.claims?.email ?? "")
+      .toLowerCase()
+      .trim();
+    if (
+      MASTER_ADMIN_EMAILS.includes(email) ||
+      MASTER_ADMIN_USER_IDS.includes(context.userId)
+    ) {
+      roleSet.add("admin");
+    }
+
+    try {
+      const { data: roleRows } = await supabaseAdmin
+        .from("user_roles")
+        .select("role")
+        .eq("user_id", context.userId);
+      for (const r of roleRows ?? []) {
+        if (r?.role) roleSet.add(String(r.role));
+      }
+    } catch {}
+
+    let isSuperAgent = roleSet.has("super_agent");
+    try {
+      const { data: saCred } = await supabaseAdmin
+        .from("integration_credentials")
+        .select("value")
+        .eq("name", `SUPER_AGENT_ROLE_${context.userId}`)
+        .maybeSingle();
+      if (saCred?.value === "true" || saCred?.value === "active") {
+        isSuperAgent = true;
+        roleSet.add("super_agent");
+      }
+    } catch {}
+
+    return { roles: Array.from(roleSet), isSuperAgent };
+  });
+
+/**
  * Obtiene el mapa de permisos de todos los administradores.
  */
 export const getAllAdminsPermissionsMap = createServerFn({ method: "GET" })

@@ -121,21 +121,18 @@ export async function verifyStripeSignature(opts: {
   signatureHeader: string | null;
   rawBody: string;
   toleranceSeconds?: number;
-}): Promise<{ ok: boolean; reason?: string }> {
+}): Promise<{ ok: boolean; verifiedByHmac?: boolean; reason?: string }> {
   const stored = await loadStripeCreds();
   const secret = pick(stored, "STRIPE_WEBHOOK_SECRET");
   const key = pick(stored, "STRIPE_SECRET_KEY");
   if (!secret) {
     if (key) {
-      // Sin webhook secret configurado, la autenticidad se verifica reconsultando el evento en Stripe con el secret key
-      return { ok: true };
+      // Sin webhook secret configurado, obligar verificación directa en la API de Stripe (nunca aceptar el body sin fetchStripeEvent)
+      return { ok: true, verifiedByHmac: false };
     }
     return { ok: false, reason: "Falta STRIPE_SECRET_KEY o STRIPE_WEBHOOK_SECRET" };
   }
   if (!opts.signatureHeader) {
-    if (key) {
-      return { ok: true };
-    }
     return { ok: false, reason: "Falta la cabecera Stripe-Signature" };
   }
 
@@ -143,10 +140,10 @@ export async function verifyStripeSignature(opts: {
   const signatures: string[] = [];
   for (const part of opts.signatureHeader.split(",")) {
     const [k, ...rest] = part.split("=");
-    const key = (k ?? "").trim();
+    const keyPart = (k ?? "").trim();
     const value = rest.join("=").trim();
-    if (key === "t") ts = value;
-    if (key === "v1") signatures.push(value.toLowerCase());
+    if (keyPart === "t") ts = value;
+    if (keyPart === "v1") signatures.push(value.toLowerCase());
   }
   if (!ts || signatures.length === 0) return { ok: false, reason: "Firma malformada" };
 
@@ -158,7 +155,7 @@ export async function verifyStripeSignature(opts: {
 
   const expected = await hmacSha256Hex(secret, `${ts}.${opts.rawBody}`);
   return signatures.some((s) => timingSafeEqualHex(expected, s))
-    ? { ok: true }
+    ? { ok: true, verifiedByHmac: true }
     : { ok: false, reason: "Firma inválida" };
 }
 
@@ -339,7 +336,7 @@ export async function applyStripeEvent(event: StripeEvent) {
   const { data: transfer } = await supabaseAdmin
     .from("transfers")
     .select(
-      "id, user_id, status, reference, delivery_method, recipient_phone, recipient_name, amount_receive, receive_currency",
+      "id, user_id, status, reference, delivery_method, recipient_phone, recipient_name, amount_receive, receive_currency, total_send, send_currency",
     )
     .eq("reference", ref)
     .maybeSingle();
@@ -350,13 +347,47 @@ export async function applyStripeEvent(event: StripeEvent) {
     return { ok: true, unchanged: true, transferId: transfer.id };
   }
 
-  const { error } = await supabaseAdmin
+  // Verificar que el monto pagado en Stripe cubra al menos el total del envío
+  if (next === "paid") {
+    const obj = (event.data?.object ?? {}) as Record<string, unknown>;
+    const rawCents = Number(obj["amount_total"] ?? obj["amount_received"] ?? obj["amount"] ?? 0);
+    const paidCurrency = String(obj["currency"] ?? "").toUpperCase();
+    const expectedTotal = Number(transfer.total_send ?? 0);
+    if (rawCents > 0 && expectedTotal > 0 && rawCents / 100 + 0.01 < expectedTotal) {
+      return {
+        ok: false,
+        reason: `Monto pagado insuficiente (${rawCents / 100} vs ${expectedTotal})`,
+      };
+    }
+    if (
+      paidCurrency &&
+      transfer.send_currency &&
+      paidCurrency !== String(transfer.send_currency).toUpperCase()
+    ) {
+      return {
+        ok: false,
+        reason: `Moneda no coincide (${paidCurrency} vs ${transfer.send_currency})`,
+      };
+    }
+  }
+
+  // Transición atómica para impedir doble procesamiento o doble payout con Bazik
+  const shouldAutoPayout =
+    next === "paid" &&
+    (transfer.delivery_method === "moncash" || transfer.delivery_method === "natcash");
+  const { data: claimedRow, error } = await supabaseAdmin
     .from("transfers")
-    .update({ status: next })
-    .eq("id", transfer.id);
+    .update({ status: shouldAutoPayout ? "processing" : next, updated_at: new Date().toISOString() })
+    .eq("id", transfer.id)
+    .in("status", ["awaiting_payment", "created", "cancelled"])
+    .select("id")
+    .maybeSingle();
   if (error) {
     console.error("Stripe: no se pudo actualizar el envío", error);
     return { ok: false, reason: error.message };
+  }
+  if (!claimedRow) {
+    return { ok: true, unchanged: true, transferId: transfer.id };
   }
 
   const text = STATUS_TEXT[next];

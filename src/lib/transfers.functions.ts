@@ -160,11 +160,30 @@ export const finalizeTransferPayout = createServerFn({ method: "POST" })
     }
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data: claimed, error: claimError } = await supabaseAdmin.rpc("claim_bazik_payout", {
-      _transfer_id: t.id,
-      _from_status: "paid",
-    });
-    if (claimError || !claimed) {
+    let claimed = false;
+    try {
+      const { data: rpcClaimed, error: claimError } = await supabaseAdmin.rpc(
+        "claim_bazik_payout",
+        {
+          _transfer_id: t.id,
+          _from_status: "paid",
+        },
+      );
+      if (!claimError && rpcClaimed) claimed = true;
+    } catch {}
+
+    if (!claimed) {
+      const { data: atomicClaim } = await supabaseAdmin
+        .from("transfers")
+        .update({ status: "processing", updated_at: new Date().toISOString() })
+        .eq("id", t.id)
+        .eq("status", "paid")
+        .select("id")
+        .maybeSingle();
+      claimed = Boolean(atomicClaim?.id);
+    }
+
+    if (!claimed) {
       throw new Error("Este envío ya está siendo procesado o ya fue enviado a Bazik.");
     }
 
@@ -260,15 +279,33 @@ export const adminConfirmTransfer = createServerFn({ method: "POST" })
       await supabaseAdmin.from("transfers").update({ agent_id: context.userId }).eq("id", t.id);
     }
 
-    // Si es MonCash/NatCash, llamar a Bazik obligatoriamente
+    // Si es MonCash/NatCash, reclamar atómicamente y llamar a Bazik obligatoriamente
     if (t.delivery_method === "moncash" || t.delivery_method === "natcash") {
+      let claimed = false;
       try {
-        await supabaseAdmin.rpc("claim_bazik_payout", {
-          _transfer_id: t.id,
-          _from_status: t.status,
-        });
-      } catch {
-        // Continuar con el intento directo
+        const { data: rpcClaimed, error: claimErr } = await supabaseAdmin.rpc(
+          "claim_bazik_payout",
+          {
+            _transfer_id: t.id,
+            _from_status: t.status,
+          },
+        );
+        if (!claimErr && rpcClaimed) claimed = true;
+      } catch {}
+
+      if (!claimed) {
+        const { data: atomicClaim } = await supabaseAdmin
+          .from("transfers")
+          .update({ status: "processing", updated_at: new Date().toISOString() })
+          .eq("id", t.id)
+          .eq("status", t.status)
+          .select("id")
+          .maybeSingle();
+        claimed = Boolean(atomicClaim?.id);
+      }
+
+      if (!claimed) {
+        throw new Error("Este envío ya fue tomado o está siendo procesado en otra solicitud.");
       }
 
       const { bazikPayout } = await import("@/lib/bazik.server");

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
+import { getMyServerRoles } from "@/lib/admin-permissions.functions";
 
 export type AppRole = "client" | "agent" | "super_agent" | "admin" | "super_admin";
 
@@ -39,16 +40,17 @@ export function useProfile() {
   const [loading, setLoading] = useState(true);
 
   const load = async (uid: string) => {
-    const [{ data: p }, { data: r }, { data: saRow }] = await Promise.all([
+    const [{ data: p }, { data: r }, serverRoles] = await Promise.all([
       supabase.from("profiles").select("*").eq("id", uid).maybeSingle(),
       supabase.from("user_roles").select("role").eq("user_id", uid),
-      supabase
-        .from("integration_credentials")
-        .select("value")
-        .eq("name", `SUPER_AGENT_ROLE_${uid}`)
-        .maybeSingle(),
+      getMyServerRoles().catch(() => null),
     ]);
-    const fetchedRoles = ((r ?? []) as { role: AppRole }[]).map((x) => x.role);
+    const fetchedRoles = Array.from(
+      new Set([
+        ...((r ?? []) as { role: AppRole }[]).map((x) => x.role),
+        ...((serverRoles?.roles ?? []) as AppRole[]),
+      ]),
+    );
     const userEmail = user?.email?.toLowerCase().trim();
     const appMeta = (user?.app_metadata ?? {}) as Record<string, unknown>;
     const isAppMetaAdmin =
@@ -68,12 +70,11 @@ export function useProfile() {
     }
 
     const isAppMetaSuperAgent =
-      appMeta["is_super_agent"] === true || appMeta["role"] === "super_agent";
+      Boolean(serverRoles?.isSuperAgent) ||
+      appMeta["is_super_agent"] === true ||
+      appMeta["role"] === "super_agent";
 
-    if (
-      (Boolean(saRow?.value) || isAppMetaSuperAgent) &&
-      !fetchedRoles.includes("super_agent")
-    ) {
+    if (isAppMetaSuperAgent && !fetchedRoles.includes("super_agent")) {
       fetchedRoles.push("super_agent");
     }
     const isUserAdmin = fetchedRoles.includes("admin") || isExplicitAdmin;
