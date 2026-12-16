@@ -63,30 +63,98 @@ const ASSET_LINKS = [
   },
 ];
 
+const CONTENT_SECURITY_POLICY =
+  "base-uri 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'self' https://*.stripe.com https://*.mercadopago.com https://*.mercadopago.com.mx;";
+
+const DISALLOWED_METHODS = new Set(["TRACE", "TRACK", "CONNECT"]);
+
+function withSecurityHeaders(request: Request, response: Response): Response {
+  const url = new URL(request.url);
+  const headers = new Headers(response.headers);
+
+  headers.delete("x-powered-by");
+  headers.set("strict-transport-security", "max-age=31536000; includeSubDomains; preload");
+  headers.set("x-content-type-options", "nosniff");
+  headers.set("x-frame-options", "DENY");
+  headers.set("referrer-policy", "strict-origin-when-cross-origin");
+  headers.set(
+    "permissions-policy",
+    "camera=(self), microphone=(), geolocation=(), payment=(self)",
+  );
+  headers.set("cross-origin-opener-policy", "same-origin-allow-popups");
+  headers.set("x-dns-prefetch-control", "off");
+  headers.set("x-permitted-cross-domain-policies", "none");
+  headers.set("content-security-policy", CONTENT_SECURITY_POLICY);
+
+  if (url.pathname !== "/.well-known/assetlinks.json") {
+    headers.set("cross-origin-resource-policy", "same-origin");
+  }
+
+  if (
+    url.pathname.startsWith("/api/") ||
+    url.pathname.startsWith("/_serverFn") ||
+    url.pathname.startsWith("/admin") ||
+    url.pathname.startsWith("/agente") ||
+    url.pathname.startsWith("/dashboard")
+  ) {
+    headers.set("cache-control", "no-store, no-cache, must-revalidate, private");
+    headers.set("pragma", "no-cache");
+  }
+
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export default {
   async fetch(request: Request, env: unknown, ctx: unknown) {
     try {
+      if (DISALLOWED_METHODS.has(request.method.toUpperCase())) {
+        return withSecurityHeaders(
+          request,
+          new Response("Method Not Allowed", { status: 405 }),
+        );
+      }
+
       const url = new URL(request.url);
+      if (
+        request.url.includes("\0") ||
+        url.pathname.includes("%00") ||
+        url.pathname.includes("/..") ||
+        url.search.length > 4096
+      ) {
+        return withSecurityHeaders(request, new Response("Bad Request", { status: 400 }));
+      }
+
       if (url.pathname === "/.well-known/assetlinks.json") {
-        return new Response(JSON.stringify(ASSET_LINKS, null, 2), {
-          status: 200,
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-            "access-control-allow-origin": "*",
-            "cache-control": "public, max-age=86400",
-          },
-        });
+        return withSecurityHeaders(
+          request,
+          new Response(JSON.stringify(ASSET_LINKS, null, 2), {
+            status: 200,
+            headers: {
+              "content-type": "application/json; charset=utf-8",
+              "access-control-allow-origin": "*",
+              "cache-control": "public, max-age=86400",
+            },
+          }),
+        );
       }
 
       const handler = await getServerEntry();
       const response = await handler.fetch(request, env, ctx);
-      return await normalizeCatastrophicSsrResponse(response);
+      const normalized = await normalizeCatastrophicSsrResponse(response);
+      return withSecurityHeaders(request, normalized);
     } catch (error) {
       console.error(error);
-      return new Response(renderErrorPage(), {
-        status: 500,
-        headers: { "content-type": "text/html; charset=utf-8" },
-      });
+      return withSecurityHeaders(
+        request,
+        new Response(renderErrorPage(), {
+          status: 500,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        }),
+      );
     }
   },
 };

@@ -223,6 +223,126 @@ export async function setUserWalletBalance(
 }
 
 /**
+ * Descuenta un monto positivo de la billetera usando control de concurrencia optimista (CAS)
+ * para impedir doble gasto si llegan solicitudes paralelas al mismo instante.
+ */
+export async function atomicDebitUserWallet(
+  supabaseAdmin: any,
+  userId: string,
+  currency: string,
+  debitAmount: number,
+  existing?: UnifiedWallet | null,
+): Promise<UnifiedWallet> {
+  if (!Number.isFinite(debitAmount) || debitAmount <= 0) {
+    throw new Error("El monto a descontar debe ser mayor a 0.");
+  }
+
+  const cur = currency.toUpperCase();
+  const target = existing ?? (await getUserWallet(supabaseAdmin, userId, cur));
+  if (!target) {
+    throw new Error(`No se encontró una billetera activa en ${cur}.`);
+  }
+
+  const currentBal = Number(target.balance) || 0;
+  if (currentBal < debitAmount || currentBal <= 0) {
+    throw new Error(
+      `Saldo insuficiente en ${cur}. Saldo actual: ${currentBal.toLocaleString()}, requerido: ${debitAmount.toLocaleString()}.`,
+    );
+  }
+
+  const nextBal = Math.round((currentBal - debitAmount) * 100) / 100;
+  const now = new Date().toISOString();
+
+  if (!target.isVirtual && !target.id.startsWith("virt-")) {
+    const { data: updatedRows, error } = await supabaseAdmin
+      .from("wallets")
+      .update({ balance: nextBal, updated_at: now })
+      .eq("id", target.id)
+      .eq("user_id", userId)
+      .eq("balance", target.balance)
+      .gte("balance", debitAmount)
+      .select("*")
+      .limit(1);
+
+    if (error) {
+      throw new Error(error.message);
+    }
+    if (!updatedRows || updatedRows.length === 0) {
+      throw new Error(
+        "Operación concurrente detectada o saldo modificado simultáneamente. Recarga la página e intenta de nuevo.",
+      );
+    }
+    const row = updatedRows[0];
+    return {
+      id: row.id,
+      user_id: userId,
+      currency: cur,
+      balance: Number(row.balance) || 0,
+      status: row.status || "active",
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+      isVirtual: false,
+    };
+  }
+
+  // Billetera virtual en integration_credentials con CAS por valor previo
+  const vKey = virtualWalletKey(userId, cur);
+  const { data: curCred } = await supabaseAdmin
+    .from("integration_credentials")
+    .select("name, value")
+    .eq("name", vKey)
+    .maybeSingle();
+
+  if (!curCred?.value) {
+    throw new Error("La billetera virtual ya no está disponible.");
+  }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(curCred.value);
+  } catch {
+    throw new Error("Estado de billetera inválido.");
+  }
+
+  const freshBal = Number(parsed?.balance) || 0;
+  if (freshBal < debitAmount) {
+    throw new Error(
+      `Saldo insuficiente en ${cur}. Saldo actual: ${freshBal.toLocaleString()}, requerido: ${debitAmount.toLocaleString()}.`,
+    );
+  }
+
+  const updatedPayload = {
+    id: String(parsed.id || target.id || `virt-${Date.now()}`),
+    user_id: userId,
+    currency: cur,
+    balance: Math.round((freshBal - debitAmount) * 100) / 100,
+    status: String(parsed.status || "active"),
+    created_at: parsed.created_at || target.created_at || now,
+    updated_at: now,
+  };
+
+  const { data: vUpdated, error: vErr } = await supabaseAdmin
+    .from("integration_credentials")
+    .update({
+      value: JSON.stringify(updatedPayload),
+      updated_at: now,
+    })
+    .eq("name", vKey)
+    .eq("value", curCred.value)
+    .select("name")
+    .limit(1);
+
+  if (vErr) throw new Error(vErr.message);
+  if (!vUpdated || vUpdated.length === 0) {
+    throw new Error(
+      "Operación concurrente detectada o saldo modificado simultáneamente. Intenta de nuevo.",
+    );
+  }
+
+  return { ...updatedPayload, isVirtual: true };
+}
+
+/**
  * Obtiene un UUID real de la tabla `wallets` para usarlo como clave foránea en
  * `wallet_transactions` cuando la operación ocurrió sobre una billetera virtual.
  */

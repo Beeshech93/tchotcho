@@ -135,12 +135,30 @@ async function getAuthorizedTransfer(
 /** Inicia el pago en Mercado Pago y retorna la URL de checkout. */
 export const mercadoPagoInitiatePayment = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .validator((input: { transferId: string }) => input)
+  .validator((input: { transferId: string }) => {
+    const id = String(input?.transferId ?? "").trim();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+      throw new Error("ID de transferencia inválido.");
+    }
+    return { transferId: id };
+  })
   .handler(async ({ data, context }) => {
+    const { checkRateLimit } = await import("@/lib/security.server");
+    const rl = checkRateLimit(`mp_init:${context.userId}`, {
+      maxRequests: 20,
+      windowMs: 60 * 1000,
+    });
+    if (!rl.ok) {
+      throw new Error("Demasiadas solicitudes de pago. Espera un minuto e inténtalo de nuevo.");
+    }
+
     const transfer = await getAuthorizedTransfer(data.transferId, context);
 
     if (!transfer) {
       throw new Error("Transferencia no encontrada");
+    }
+    if (transfer.status !== "awaiting_payment" && transfer.status !== "created") {
+      throw new Error("Este envío ya no está pendiente de pago.");
     }
 
     const isMexico = transfer.origin_country === "MX" || transfer.send_currency === "MXN" || CARD_METHODS.includes(transfer.payment_method);

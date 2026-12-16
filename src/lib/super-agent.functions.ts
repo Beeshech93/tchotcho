@@ -272,6 +272,7 @@ export const addSubordinateAgent = createServerFn({ method: "POST" })
         console.warn("[addSubordinateAgent] listUsers check:", e);
       }
 
+      let newlyCreated = false;
       if (!foundUserId) {
         const createRes = await supabaseAdmin.auth.admin.createUser({
           email: cleanEmail,
@@ -288,36 +289,38 @@ export const addSubordinateAgent = createServerFn({ method: "POST" })
           throw new Error(`Error al registrar el agente: ${createRes.error.message}`);
         }
         foundUserId = createRes.data.user.id;
+        newlyCreated = true;
       }
 
       finalTargetUserId = foundUserId;
 
-      // Actualizar perfil
-      const now = new Date().toISOString();
-      await supabaseAdmin.from("profiles").upsert({
-        id: foundUserId,
-        full_name: cleanName,
-        phone: cleanPhone,
-        country: input.newAgent.country || "HT",
-        language: "es",
-        kyc_status: "none",
-        updated_at: now,
-      });
+      if (newlyCreated) {
+        // Actualizar perfil únicamente para cuentas recién creadas
+        const now = new Date().toISOString();
+        await supabaseAdmin.from("profiles").upsert({
+          id: foundUserId,
+          full_name: cleanName,
+          phone: cleanPhone,
+          country: input.newAgent.country || "HT",
+          language: "es",
+          kyc_status: "none",
+          updated_at: now,
+        });
 
-      // Generar enlace de contraseña
-      const publicUrl =
-        process.env["PUBLIC_URL"] ||
-        process.env["VITE_PUBLIC_URL"] ||
-        "https://tchotcho.app";
-      const cleanPublicUrl = publicUrl.replace(/\/$/, "");
-      const redirectUrl = `${cleanPublicUrl}/restablecer-password`;
+        // Generar enlace de contraseña para enviarlo exclusivamente por correo
+        const publicUrl =
+          process.env["PUBLIC_URL"] ||
+          process.env["VITE_PUBLIC_URL"] ||
+          "https://tchotcho.app";
+        const cleanPublicUrl = publicUrl.replace(/\/$/, "");
+        const redirectUrl = `${cleanPublicUrl}/restablecer-password`;
 
-      actionLink = redirectUrl;
-      try {
-        const { data: linkData } = await supabaseAdmin.auth.admin.generateLink({
-          type: "recovery",
-          email: cleanEmail,
-          options: { redirectTo: redirectUrl },
+        actionLink = redirectUrl;
+        try {
+          const { data: linkData } = await supabaseAdmin.auth.admin.generateLink({
+            type: "recovery",
+            email: cleanEmail,
+            options: { redirectTo: redirectUrl },
         });
         if (linkData?.properties?.action_link) {
           actionLink = linkData.properties.action_link;
@@ -364,30 +367,9 @@ export const addSubordinateAgent = createServerFn({ method: "POST" })
           emailSent = true;
         } catch {}
       }
-    } else if (input.targetUserId) {
-      // Para usuarios existentes agregados como agentes, generar también enlace de acceso
-      try {
-        const { data: userData } = await supabaseAdmin.auth.admin.getUserById(input.targetUserId);
-        const existingEmail = userData?.user?.email;
-        if (existingEmail) {
-          const publicUrl =
-            process.env["PUBLIC_URL"] ||
-            process.env["VITE_PUBLIC_URL"] ||
-            "https://tchotcho.app";
-          const cleanPublicUrl = publicUrl.replace(/\/$/, "");
-          const redirectUrl = `${cleanPublicUrl}/restablecer-password`;
-          const { data: linkData } = await supabaseAdmin.auth.admin.generateLink({
-            type: "recovery",
-            email: existingEmail,
-            options: { redirectTo: redirectUrl },
-          });
-          if (linkData?.properties?.action_link) {
-            actionLink = linkData.properties.action_link;
-          }
-        }
-      } catch (e) {
-        console.warn("[addSubordinateAgent] generateLink for existing user:", e);
       }
+      // Nunca exponer el enlace secreto de recuperación en la respuesta HTTP
+      actionLink = undefined;
     }
 
     if (!finalTargetUserId) {
@@ -396,6 +378,27 @@ export const addSubordinateAgent = createServerFn({ method: "POST" })
 
     if (finalTargetUserId === context.userId) {
       throw new Error("No puedes agregarte a ti mismo como tu propio agente subordinado.");
+    }
+
+    // Impedir que un Super Agente tome un agente perteneciente a otro Super Agente
+    const { verifyIsAdmin } = await import("@/lib/admin.server");
+    if (!(await verifyIsAdmin(context))) {
+      const existingParentKey = getAgentParentKey(finalTargetUserId);
+      const { data: existingParent } = await supabaseAdmin
+        .from("integration_credentials")
+        .select("value")
+        .eq("name", existingParentKey)
+        .maybeSingle();
+      if (existingParent?.value) {
+        try {
+          const parsedParent = JSON.parse(existingParent.value);
+          if (parsedParent?.superAgentId && parsedParent.superAgentId !== context.userId) {
+            throw new Error("Este agente ya pertenece a la red de otro Super Agente.");
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message.includes("ya pertenece")) throw err;
+        }
+      }
     }
 
     // 1. Validar que el usuario objetivo NO sea un Super Agente ni Administrador
@@ -705,7 +708,13 @@ export const searchAvailableUsersForAgent = createServerFn({ method: "GET" })
       } catch {}
     }
 
-    // Obtener perfiles de la base de datos
+    // Obtener perfiles de la base de datos excluyendo administradores
+    const { data: adminRoles } = await supabaseAdmin
+      .from("user_roles")
+      .select("user_id")
+      .eq("role", "admin");
+    const adminIds = new Set((adminRoles ?? []).map((r) => r.user_id));
+
     const { data: profiles } = await supabaseAdmin
       .from("profiles")
       .select("id, full_name, phone")
@@ -713,7 +722,7 @@ export const searchAvailableUsersForAgent = createServerFn({ method: "GET" })
       .limit(100);
 
     const available = (profiles ?? [])
-      .filter((p) => !existingIds.includes(p.id))
+      .filter((p) => !existingIds.includes(p.id) && !adminIds.has(p.id))
       .map((p) => ({
         id: p.id,
         fullName: p.full_name || "Usuario",

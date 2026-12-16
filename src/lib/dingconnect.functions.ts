@@ -27,6 +27,15 @@ export const dingSendTopup = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input: DingTopupInput) => parseDingTopupInput(input))
   .handler(async ({ data, context }) => {
+    const { checkRateLimit } = await import("@/lib/security.server");
+    const rl = checkRateLimit(`ding_topup:${context.userId}`, {
+      maxRequests: 15,
+      windowMs: 60 * 1000,
+    });
+    if (!rl.ok) {
+      throw new Error("Demasiadas solicitudes de recarga. Espera un minuto e inténtalo de nuevo.");
+    }
+
     const { dingValidateAccountNumber, normalizeDingSku } = await import("@/lib/dingconnect.server");
     const effectiveSku = normalizeDingSku(data.skuCode, data.operator, data.countryCode);
     const validation = await dingValidateAccountNumber({
@@ -142,30 +151,28 @@ export const dingSendTopup = createServerFn({ method: "POST" })
         );
       }
 
-      // Descontar saldo
-      const nextBal = Math.round((currentBal - requiredAmount) * 100) / 100;
-      if (targetWallet.id.startsWith("virt-")) {
-        const vKey = `AGENT_VIRTUAL_WALLET_${context.userId}_${targetWallet.currency}`;
-        await supabaseAdmin.from("integration_credentials").upsert({
-          name: vKey,
-          value: JSON.stringify({
-            id: targetWallet.id,
-            user_id: context.userId,
-            currency: targetWallet.currency,
-            balance: nextBal,
-            status: "active",
-            updated_at: new Date().toISOString(),
-          }),
-          updated_at: new Date().toISOString(),
-        });
-      } else {
-        await supabaseAdmin
-          .from("wallets")
-          .update({ balance: nextBal, updated_at: new Date().toISOString() })
-          .eq("id", targetWallet.id);
-      }
+      // Descontar saldo atómicamente (CAS) para prevenir doble gasto en peticiones paralelas
+      const { atomicDebitUserWallet, recordWalletTx } = await import("@/lib/wallet-storage.server");
+      const debited = await atomicDebitUserWallet(
+        supabaseAdmin,
+        context.userId,
+        targetWallet.currency,
+        requiredAmount,
+        {
+          id: targetWallet.id,
+          user_id: context.userId,
+          currency: targetWallet.currency,
+          balance: Number(targetWallet.balance),
+          status: "active",
+          isVirtual: targetWallet.id.startsWith("virt-"),
+        },
+      );
+      targetWallet = {
+        id: debited.id,
+        balance: debited.balance,
+        currency: debited.currency,
+      };
 
-      const { recordWalletTx } = await import("@/lib/wallet-storage.server");
       await recordWalletTx(supabaseAdmin, {
         userId: context.userId,
         walletId: targetWallet.id,
@@ -316,31 +323,37 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
     }) => input,
   )
   .handler(async ({ data, context }) => {
+    const { checkRateLimit } = await import("@/lib/security.server");
+    const rl = checkRateLimit(`ding_checkout:${context.userId}`, {
+      maxRequests: 20,
+      windowMs: 60 * 1000,
+    });
+    if (!rl.ok) {
+      throw new Error("Demasiadas solicitudes. Espera un minuto e inténtalo de nuevo.");
+    }
+
     const { dingValidateAccountNumber, normalizeDingSku } = await import("@/lib/dingconnect.server");
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
+    const payAmount = Number(data.payAmount);
+    if (!Number.isFinite(payAmount) || payAmount <= 0 || payAmount > 100_000) {
+      throw new Error("El monto de pago debe ser válido y mayor a 0.");
+    }
+
     const effectiveSku = normalizeDingSku(data.skuCode, data.operator, data.countryCode);
-    let effectiveTopupAmount = Number(data.topupAmount) || Number(data.payAmount) || 0;
+    const fromCur = (data.payCurrency || "USD").toUpperCase();
+    let effectiveTopupAmount = Number(data.topupAmount) || payAmount;
     let effectiveTopupCurrency = (data.topupCurrency || "HTG").toUpperCase();
 
-    // Si el destino es Haití y el cliente envió la moneda local (ej. MXN) sin convertir, convertir a HTG con topup_rates / exchange_rates
-    if ((data.countryCode || "HT").toUpperCase() === "HT" && effectiveTopupCurrency !== "HTG") {
-      const fromCur = (data.payCurrency || effectiveTopupCurrency).toUpperCase();
-      let convRate: number | null = null;
-      const { data: tRate } = await supabaseAdmin
-        .from("topup_rates")
-        .select("rate")
-        .eq("is_active", true)
-        .eq("from_currency", fromCur)
-        .eq("to_currency", "HTG")
-        .order("updated_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (tRate?.rate && Number(tRate.rate) > 0) {
-        convRate = Number(tRate.rate);
+    // Calcular en servidor la conversión real para recargas a Haití cuando la moneda de pago no es HTG
+    if ((data.countryCode || "HT").toUpperCase() === "HT") {
+      if (fromCur === "HTG") {
+        effectiveTopupAmount = payAmount;
+        effectiveTopupCurrency = "HTG";
       } else {
-        const { data: eRate } = await supabaseAdmin
-          .from("exchange_rates")
+        let convRate: number | null = null;
+        const { data: tRate } = await supabaseAdmin
+          .from("topup_rates")
           .select("rate")
           .eq("is_active", true)
           .eq("from_currency", fromCur)
@@ -348,12 +361,27 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
           .order("updated_at", { ascending: false })
           .limit(1)
           .maybeSingle();
-        if (eRate?.rate && Number(eRate.rate) > 0) convRate = Number(eRate.rate);
+        if (tRate?.rate && Number(tRate.rate) > 0) {
+          convRate = Number(tRate.rate);
+        } else {
+          const { data: eRate } = await supabaseAdmin
+            .from("exchange_rates")
+            .select("rate")
+            .eq("is_active", true)
+            .eq("from_currency", fromCur)
+            .eq("to_currency", "HTG")
+            .order("updated_at", { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          if (eRate?.rate && Number(eRate.rate) > 0) convRate = Number(eRate.rate);
+        }
+        if (convRate && convRate > 0) {
+          effectiveTopupAmount = Math.round(payAmount * convRate * 100) / 100;
+          effectiveTopupCurrency = "HTG";
+        }
       }
-      if (convRate && convRate > 0) {
-        effectiveTopupAmount = Math.round(Number(data.payAmount) * convRate * 100) / 100;
-        effectiveTopupCurrency = "HTG";
-      }
+    } else if (effectiveTopupCurrency === fromCur) {
+      effectiveTopupAmount = payAmount;
     }
 
     const validation = await dingValidateAccountNumber({

@@ -433,3 +433,238 @@ CREATE POLICY "crypto_assets_admin_write" ON public.crypto_assets
 FOR ALL TO authenticated
 USING (public.is_admin_actor())
 WITH CHECK (public.is_admin_actor());
+
+-- 15. Eliminar RPC bootstrap y revocar RPCs heredadas que no deben ejecutarse directo desde cliente
+DROP FUNCTION IF EXISTS public.claim_admin_if_none();
+
+DO $$
+DECLARE
+  fn_sig text;
+  revoke_sigs text[] := ARRAY[
+    'public.set_user_role(uuid, public.app_role)',
+    'public.create_topup_direct(text, text, text, text, numeric, text)',
+    'public.create_topup_pending(text, text, text, text, numeric, text, text, text)',
+    'public.create_topup(uuid, text, text, text, text, numeric)',
+    'public.p2p_send(uuid, text, numeric, text)',
+    'public.find_user_by_phone(text)',
+    'public.admin_adjust_wallet(uuid, numeric, text)',
+    'public.convert_wallet(uuid, text, numeric)',
+    'public.issue_virtual_card(uuid, text, text, boolean)',
+    'public.set_card_status(uuid, text)',
+    'public.card_purchase(uuid, text, numeric)',
+    'public.ensure_wallet(text)',
+    'public.update_support_config(text, text, text, text)'
+  ];
+BEGIN
+  FOREACH fn_sig IN ARRAY revoke_sigs LOOP
+    BEGIN
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, anon, authenticated', fn_sig);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', fn_sig);
+    EXCEPTION WHEN undefined_function OR undefined_object THEN
+      NULL;
+    END;
+  END LOOP;
+END $$;
+
+-- Quitar permiso anon a utilidades de roles
+DO $$
+BEGIN
+  REVOKE ALL ON FUNCTION public.is_staff(uuid) FROM PUBLIC, anon;
+  GRANT EXECUTE ON FUNCTION public.is_staff(uuid) TO authenticated, service_role;
+EXCEPTION WHEN undefined_function THEN NULL;
+END $$;
+
+DO $$
+BEGIN
+  REVOKE ALL ON FUNCTION public.has_role(uuid, text) FROM PUBLIC, anon;
+  GRANT EXECUTE ON FUNCTION public.has_role(uuid, text) TO authenticated, service_role;
+EXCEPTION WHEN undefined_function THEN NULL;
+END $$;
+
+DO $$
+BEGIN
+  REVOKE ALL ON FUNCTION public.has_role(uuid, public.app_role) FROM PUBLIC, anon;
+  GRANT EXECUTE ON FUNCTION public.has_role(uuid, public.app_role) TO authenticated, service_role;
+EXCEPTION WHEN undefined_function OR undefined_object THEN NULL;
+END $$;
+
+-- 16. Endurecer RPCs de recargas y cripto para exigir estrictamente ADMIN (no agentes/staff)
+CREATE OR REPLACE FUNCTION public.admin_set_topup_status(_topup_id uuid, _status text, _detail text DEFAULT NULL)
+RETURNS public.topups
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  _row public.topups;
+  _wallet public.wallets;
+  _did_refund boolean := false;
+BEGIN
+  IF NOT public.is_admin_actor() THEN
+    RAISE EXCEPTION 'Solo administradores autorizados';
+  END IF;
+  IF _status NOT IN ('pending','processing','completed','failed','refunded') THEN
+    RAISE EXCEPTION 'Estado inválido';
+  END IF;
+
+  SELECT * INTO _row FROM public.topups WHERE id = _topup_id FOR UPDATE;
+  IF _row.id IS NULL THEN RAISE EXCEPTION 'Recarga no encontrada'; END IF;
+
+  IF _status IN ('failed', 'refunded') AND NOT coalesce(_row.refunded, false) AND _row.wallet_id IS NOT NULL THEN
+    SELECT * INTO _wallet FROM public.wallets WHERE id = _row.wallet_id FOR UPDATE;
+    IF _wallet.id IS NOT NULL THEN
+      UPDATE public.wallets
+         SET balance = balance + coalesce(_row.pay_amount, _row.amount), updated_at = now()
+       WHERE id = _wallet.id;
+      _did_refund := true;
+    END IF;
+  END IF;
+
+  UPDATE public.topups
+     SET status = _status,
+         status_detail = coalesce(_detail, status_detail),
+         refunded = refunded OR _did_refund,
+         updated_at = now()
+   WHERE id = _topup_id
+   RETURNING * INTO _row;
+
+  RETURN _row;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.admin_set_topup_status(uuid, text, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.admin_set_topup_status(uuid, text, text) TO authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.approve_crypto_deposit(_deposit_id uuid, _approve boolean, _notes text DEFAULT NULL)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  _uid uuid := auth.uid();
+  _d public.crypto_deposits%ROWTYPE;
+  _a public.crypto_assets%ROWTYPE;
+  _w uuid;
+  _htg numeric;
+BEGIN
+  IF NOT public.is_admin_actor() THEN
+    RAISE EXCEPTION 'Solo administradores autorizados';
+  END IF;
+  SELECT * INTO _d FROM public.crypto_deposits WHERE id = _deposit_id FOR UPDATE;
+  IF _d.id IS NULL THEN RAISE EXCEPTION 'Depósito no encontrado'; END IF;
+  IF _d.status <> 'pending' THEN RAISE EXCEPTION 'Depósito ya revisado'; END IF;
+
+  IF NOT _approve THEN
+    UPDATE public.crypto_deposits SET status = 'rejected', review_notes = _notes, reviewed_by = _uid WHERE id = _deposit_id;
+    INSERT INTO public.notifications (user_id, title, body)
+    VALUES (_d.user_id, 'Depósito cripto rechazado', coalesce(_notes, 'Revisa el comprobante enviado.'));
+    RETURN true;
+  END IF;
+
+  SELECT * INTO _a FROM public.crypto_assets WHERE id = _d.asset_id;
+  _htg := round(_d.amount_crypto * _a.htg_rate * (1 - _a.fee_percent / 100), 2);
+  INSERT INTO public.wallets (user_id, currency) VALUES (_d.user_id, 'HTG')
+  ON CONFLICT (user_id, currency) DO UPDATE SET updated_at = now() RETURNING id INTO _w;
+  UPDATE public.wallets SET balance = balance + _htg WHERE id = _w;
+  INSERT INTO public.wallet_transactions (wallet_id, user_id, kind, amount, currency, description)
+  VALUES (_w, _d.user_id, 'crypto_in', _htg, 'HTG', 'Depósito ' || _a.code || ' ' || _a.network);
+  UPDATE public.crypto_deposits
+     SET status = 'approved', rate = _a.htg_rate, amount_htg = _htg,
+         review_notes = _notes, reviewed_by = _uid
+   WHERE id = _deposit_id;
+  INSERT INTO public.notifications (user_id, title, body)
+  VALUES (_d.user_id, 'Depósito cripto acreditado', _htg::text || ' HTG disponibles en tu saldo');
+  RETURN true;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.approve_crypto_deposit(uuid, boolean, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.approve_crypto_deposit(uuid, boolean, text) TO authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.settle_crypto_withdrawal(_id uuid, _status text, _notes text DEFAULT NULL, _provider_ref text DEFAULT NULL)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  _r public.crypto_withdrawals%ROWTYPE;
+  _w uuid;
+BEGIN
+  IF NOT public.is_admin_actor() THEN
+    RAISE EXCEPTION 'Solo administradores autorizados';
+  END IF;
+  IF _status NOT IN ('completed','rejected','processing') THEN RAISE EXCEPTION 'Estado inválido'; END IF;
+  SELECT * INTO _r FROM public.crypto_withdrawals WHERE id = _id FOR UPDATE;
+  IF _r.id IS NULL THEN RAISE EXCEPTION 'Retiro no encontrado'; END IF;
+  IF _r.status IN ('completed','rejected') THEN RAISE EXCEPTION 'Retiro ya cerrado'; END IF;
+  IF _status = 'rejected' THEN
+    SELECT id INTO _w FROM public.wallets WHERE user_id = _r.user_id AND currency = 'HTG' FOR UPDATE;
+    UPDATE public.wallets SET balance = balance + _r.amount_htg WHERE id = _w;
+    INSERT INTO public.wallet_transactions (wallet_id, user_id, kind, amount, currency, description)
+    VALUES (_w, _r.user_id, 'crypto_refund', _r.amount_htg, 'HTG', 'Retiro rechazado ' || _r.reference);
+  END IF;
+  UPDATE public.crypto_withdrawals
+     SET status = _status, review_notes = _notes, provider_ref = coalesce(_provider_ref, provider_ref)
+   WHERE id = _id;
+  INSERT INTO public.notifications (user_id, title, body)
+  VALUES (_r.user_id, 'Retiro ' || _r.reference, 'Nuevo estado: ' || _status);
+  RETURN true;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.settle_crypto_withdrawal(uuid, text, text, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.settle_crypto_withdrawal(uuid, text, text, text) TO authenticated, service_role;
+
+-- 17. Proteger inserción de depósitos cripto (ni agentes pueden auto-aprobar depósitos)
+CREATE OR REPLACE FUNCTION public.guard_crypto_deposit()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF public.is_admin_actor() THEN
+    RETURN NEW;
+  END IF;
+  NEW.status := 'pending';
+  NEW.reviewed_by := NULL;
+  NEW.review_notes := NULL;
+  NEW.amount_htg := 0;
+  NEW.rate := 0;
+  IF NEW.amount_crypto IS NULL OR NEW.amount_crypto <= 0 THEN
+    RAISE EXCEPTION 'Monto inválido';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+-- 18. Trigger anti-escalación en user_roles (impide modificar roles desde sesiones no admin/service_role)
+CREATE OR REPLACE FUNCTION public.guard_user_roles_mutations()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF auth.role() = 'service_role' OR auth.uid() IS NULL OR public.is_admin_actor() THEN
+    RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+  END IF;
+
+  INSERT INTO public.security_events (event_type, severity, user_id, detail)
+  VALUES (
+    'unauthorized_action',
+    'critical',
+    auth.uid(),
+    jsonb_build_object('table', 'user_roles', 'op', TG_OP)
+  );
+  RAISE EXCEPTION 'No autorizado para modificar roles de usuario.';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_guard_user_roles_mutations ON public.user_roles;
+CREATE TRIGGER trg_guard_user_roles_mutations
+BEFORE INSERT OR UPDATE OR DELETE ON public.user_roles
+FOR EACH ROW
+EXECUTE FUNCTION public.guard_user_roles_mutations();

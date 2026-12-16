@@ -57,10 +57,7 @@ export const Route = createFileRoute("/api/public/bazik/payout")({
           return new Response("Invalid signature", { status: 401 });
         }
 
-        const payload =
-          body && Object.keys(body).length > 0
-            ? body
-            : (JSON.parse(raw || "{}") as Record<string, unknown>);
+        const payload = body;
         const nested = payload["data"] as Record<string, unknown> | undefined;
         const withdrawal = payload["withdrawal"] as Record<string, unknown> | undefined;
         const reference = bazikExtractReference(payload) ?? url.searchParams.get("reference");

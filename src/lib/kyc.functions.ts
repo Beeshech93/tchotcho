@@ -49,6 +49,17 @@ function validateOwnStoragePath(path: string, userId: string): string {
   return cleaned;
 }
 
+const ALLOWED_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+  "image/heic",
+  "image/heif",
+  "application/pdf",
+]);
+const MAX_KYC_FILE_BYTES = 15 * 1024 * 1024;
+
 function decodeBase64File(base64Str: string): { buffer: Buffer; contentType: string } {
   let cleanBase64 = base64Str.trim();
   let contentType = "image/jpeg";
@@ -56,9 +67,12 @@ function decodeBase64File(base64Str: string): { buffer: Buffer; contentType: str
   const commaIdx = cleanBase64.indexOf(",");
   if (cleanBase64.startsWith("data:") && commaIdx !== -1) {
     const header = cleanBase64.slice(5, commaIdx);
-    const mime = header.split(";")[0]?.trim();
+    const mime = header.split(";")[0]?.trim().toLowerCase();
     if (mime && mime.includes("/")) {
-      contentType = mime;
+      if (!ALLOWED_MIME_TYPES.has(mime)) {
+        throw new Error("Formato de documento no permitido. Usa JPG, PNG, WEBP, HEIC o PDF.");
+      }
+      contentType = mime === "image/jpg" ? "image/jpeg" : mime;
     }
     cleanBase64 = cleanBase64.slice(commaIdx + 1);
   }
@@ -66,6 +80,9 @@ function decodeBase64File(base64Str: string): { buffer: Buffer; contentType: str
   const buffer = Buffer.from(cleanBase64, "base64");
   if (buffer.length === 0) {
     throw new Error("El archivo de imagen está vacío o dañado.");
+  }
+  if (buffer.length > MAX_KYC_FILE_BYTES) {
+    throw new Error("El archivo supera el tamaño máximo permitido de 15 MB.");
   }
   return { buffer, contentType };
 }
@@ -79,6 +96,15 @@ export const createKycUploadUrls = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input: z.infer<typeof createUploadUrlsSchema>) => createUploadUrlsSchema.parse(input))
   .handler(async ({ data, context }) => {
+    const { checkRateLimit } = await import("@/lib/security.server");
+    const rl = checkRateLimit(`kyc_urls:${context.userId}`, {
+      maxRequests: 15,
+      windowMs: 10 * 60 * 1000,
+    });
+    if (!rl.ok) {
+      throw new Error("Demasiados intentos de subida de documentos. Espera unos minutos.");
+    }
+
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const userId = context.userId;
 
@@ -135,6 +161,15 @@ export const submitKycVerification = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input: z.infer<typeof submitKycSchema>) => submitKycSchema.parse(input))
   .handler(async ({ data, context }) => {
+    const { checkRateLimit } = await import("@/lib/security.server");
+    const rl = checkRateLimit(`kyc_submit:${context.userId}`, {
+      maxRequests: 10,
+      windowMs: 10 * 60 * 1000,
+    });
+    if (!rl.ok) {
+      throw new Error("Has enviado demasiadas solicitudes de verificación. Espera unos minutos.");
+    }
+
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const userId = context.userId;
 

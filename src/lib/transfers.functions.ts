@@ -474,9 +474,8 @@ export const agentCreateCashTransfer = createServerFn({ method: "POST" })
 
     // REGLA AGENTES: Sin saldo en su Billetera de Envíos de Dinero no pueden enviar nada.
     // Los administradores no requieren saldo.
-    const { getUserWallet, setUserWalletBalance, recordWalletTx } = await import(
-      "@/lib/wallet-storage.server"
-    );
+    const { getUserWallet, setUserWalletBalance, atomicDebitUserWallet, recordWalletTx } =
+      await import("@/lib/wallet-storage.server");
     let agentWallet: Awaited<ReturnType<typeof getUserWallet>> = null;
     let deductAmount = totalSend;
     if (!isAdminData) {
@@ -571,17 +570,23 @@ export const agentCreateCashTransfer = createServerFn({ method: "POST" })
       message: `Envío en procesamiento automático hacia ${data.deliveryMethod.toUpperCase()}.`,
     });
 
-    // Descontar saldo de la Billetera de Envíos de Dinero del agente (real o virtual)
+    // Descontar saldo de la Billetera de Envíos de Dinero del agente atómicamente (CAS anti doble gasto)
     if (!isAdminData && agentWallet) {
-      const currentBal = Number(agentWallet.balance) || 0;
-      const nextBal = Math.round((currentBal - deductAmount) * 100) / 100;
-      agentWallet = await setUserWalletBalance(
-        supabaseAdmin,
-        context.userId,
-        agentWallet.currency,
-        nextBal,
-        agentWallet,
-      );
+      try {
+        agentWallet = await atomicDebitUserWallet(
+          supabaseAdmin,
+          context.userId,
+          agentWallet.currency,
+          deductAmount,
+          agentWallet,
+        );
+      } catch (debitErr) {
+        await supabaseAdmin
+          .from("transfers")
+          .update({ status: "cancelled", updated_at: new Date().toISOString() })
+          .eq("id", newTransfer.id);
+        throw debitErr;
+      }
 
       await recordWalletTx(supabaseAdmin, {
         userId: context.userId,
@@ -808,9 +813,8 @@ export const agentConfirmCashPayment = createServerFn({ method: "POST" })
     }
 
     // REGLA AGENTES: Verificar que el agente cuente con saldo en su Billetera de Envíos de Dinero
-    const { getUserWallet, setUserWalletBalance, recordWalletTx } = await import(
-      "@/lib/wallet-storage.server"
-    );
+    const { getUserWallet, setUserWalletBalance, atomicDebitUserWallet, recordWalletTx } =
+      await import("@/lib/wallet-storage.server");
     let agentWallet: Awaited<ReturnType<typeof getUserWallet>> = null;
     const sendRequired = Number(t.total_send || t.amount_send);
     const recvRequired = Number(t.amount_receive);
@@ -850,28 +854,40 @@ export const agentConfirmCashPayment = createServerFn({ method: "POST" })
       }
     }
 
-    // Asignar al agente actual y marcar como processing
-    const { error: updErr } = await supabaseAdmin
+    // Reclamar atómicamente el envío solo si sigue pendiente (evita cobro/payout duplicado en paralelo)
+    const { data: claimedTransfer, error: updErr } = await supabaseAdmin
       .from("transfers")
       .update({
         agent_id: context.userId,
         status: "processing",
       })
-      .eq("id", t.id);
+      .eq("id", t.id)
+      .in("status", ["awaiting_payment", "created"])
+      .select("id")
+      .maybeSingle();
 
     if (updErr) throw new Error(updErr.message);
+    if (!claimedTransfer) {
+      throw new Error("Este envío ya fue tomado o está siendo procesado en otra solicitud.");
+    }
 
-    // Descontar saldo de la Billetera de Envíos de Dinero del agente (real o virtual)
+    // Descontar saldo atómicamente de la Billetera de Envíos de Dinero del agente
     if (!isAdminData && agentWallet) {
-      const currentBal = Number(agentWallet.balance) || 0;
-      const nextBal = Math.round((currentBal - deductRequired) * 100) / 100;
-      agentWallet = await setUserWalletBalance(
-        supabaseAdmin,
-        context.userId,
-        agentWallet.currency,
-        nextBal,
-        agentWallet,
-      );
+      try {
+        agentWallet = await atomicDebitUserWallet(
+          supabaseAdmin,
+          context.userId,
+          agentWallet.currency,
+          deductRequired,
+          agentWallet,
+        );
+      } catch (debitErr) {
+        await supabaseAdmin
+          .from("transfers")
+          .update({ agent_id: null, status: t.status })
+          .eq("id", t.id);
+        throw debitErr;
+      }
 
       await recordWalletTx(supabaseAdmin, {
         userId: context.userId,
