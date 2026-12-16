@@ -116,12 +116,33 @@ export const requireSupabaseAuth = createMiddleware({ type: "function" }).server
       throw new Error("Unauthorized: No user ID found in token");
     }
 
+    // Bloquear cuentas con correos temporales/desechables, dominios sin MX real o sin confirmar
+    const userEmail = String(userData.user.email ?? "").trim();
+    if (userEmail) {
+      if (!userData.user.email_confirmed_at) {
+        throw new Error("Unauthorized: Email address not confirmed");
+      }
+      const { verifyAccountEmailAllowed } = await import("@/lib/email-validation.server");
+      const emailCheck = await verifyAccountEmailAllowed(userEmail);
+      if (!emailCheck.ok) {
+        console.warn("[requireSupabaseAuth] Correo bloqueado:", userEmail, emailCheck.reason);
+        throw new Error("Unauthorized: Disallowed or fake email address");
+      }
+    }
+
+    const sanitizedUserMeta = { ...(userData.user.user_metadata ?? {}) };
+    delete sanitizedUserMeta["is_admin"];
+    delete sanitizedUserMeta["is_super_agent"];
+    delete sanitizedUserMeta["role"];
+    delete sanitizedUserMeta["admin"];
+
     return next({
       context: {
         supabase,
         userId: userData.user.id,
         claims: {
           ...userData.user,
+          user_metadata: sanitizedUserMeta,
           sub: userData.user.id,
         },
       },

@@ -64,16 +64,16 @@ export const adminAdjustAgentBalance = createServerFn({ method: "POST" })
 
     const isSubordinateAgent = Boolean(parentCred?.value);
 
-    // 4. Verificar metadatos de auth.users como respaldo
+    // 4. Verificar app_metadata firmado de auth.users (nunca user_metadata editable por el cliente)
     let isMetadataAgent = false;
     try {
       const { data: uData } = await supabaseAdmin.auth.admin.getUserById(input.agentUserId);
-      const meta = uData?.user?.user_metadata as any;
+      const appMeta = uData?.user?.app_metadata as any;
       if (
-        meta?.role === "agent" ||
-        meta?.role === "super_agent" ||
-        meta?.is_super_agent === true ||
-        Boolean(meta?.parent_super_agent_id)
+        appMeta?.role === "agent" ||
+        appMeta?.role === "super_agent" ||
+        appMeta?.is_super_agent === true ||
+        Boolean(appMeta?.parent_super_agent_id)
       ) {
         isMetadataAgent = true;
       }

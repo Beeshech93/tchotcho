@@ -161,7 +161,14 @@ async function queryDohMx(url: string): Promise<{ status: number; answers: any[]
   }
 }
 
+const mxCache = new Map<string, { valid: boolean; expiresAt: number }>();
+
 async function domainHasValidMx(domain: string): Promise<boolean> {
+  const cached = mxCache.get(domain);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.valid;
+  }
+
   const encoded = encodeURIComponent(domain);
   const endpoints = [
     `https://cloudflare-dns.com/dns-query?name=${encoded}&type=MX`,
@@ -174,6 +181,7 @@ async function domainHasValidMx(domain: string): Promise<boolean> {
 
     // NXDOMAIN (3) o SERVFAIL (2) => dominio inexistente o roto
     if (dnsRes.status !== 0) {
+      mxCache.set(domain, { valid: false, expiresAt: Date.now() + 3600_000 });
       return false;
     }
 
@@ -185,11 +193,43 @@ async function domainHasValidMx(domain: string): Promise<boolean> {
       return exchange.length > 1 && exchange !== ".";
     });
 
+    mxCache.set(domain, { valid: validMx, expiresAt: Date.now() + 3600_000 });
     return validMx;
   }
 
-  // Si ambos servicios DNS no respondieron por red, no bloquear falsamente por timeout de red
+  // Si ambos servicios DNS no respondieron por red, no cachear
   return true;
+}
+
+/** Verificación rápida síncrona contra dominios desechables, TLDs reservados y formato. */
+export function isBlockedOrFakeEmailDomain(rawEmail: string): {
+  blocked: boolean;
+  reason?: string;
+} {
+  const email = String(rawEmail ?? "")
+    .toLowerCase()
+    .trim();
+  const atIndex = email.lastIndexOf("@");
+  if (!email || atIndex <= 0) {
+    return { blocked: true, reason: "Correo electrónico inválido." };
+  }
+  const domain = email.slice(atIndex + 1);
+  const tld = domain.split(".").pop() || "";
+  if (BLOCKED_TLDS.has(tld) || tld.length < 2) {
+    return {
+      blocked: true,
+      reason: "No se permiten correos de prueba o dominios no válidos.",
+    };
+  }
+  for (const blocked of BLOCKED_DOMAINS) {
+    if (domain === blocked || domain.endsWith(`.${blocked}`)) {
+      return {
+        blocked: true,
+        reason: "No se permiten correos temporales, desechables o de prueba.",
+      };
+    }
+  }
+  return { blocked: false };
 }
 
 /**
@@ -262,6 +302,17 @@ export async function validateRealEmail(rawEmail: string): Promise<EmailValidati
   }
 
   return { ok: true, email };
+}
+
+/**
+ * Verificación de correo para sesiones autenticadas existentes (incluye caché de MX).
+ */
+export async function verifyAccountEmailAllowed(rawEmail: string): Promise<EmailValidationResult> {
+  const fast = isBlockedOrFakeEmailDomain(rawEmail);
+  if (fast.blocked) {
+    return { ok: false, reason: fast.reason || "Correo no permitido." };
+  }
+  return validateRealEmail(rawEmail);
 }
 
 /**

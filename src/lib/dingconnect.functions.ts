@@ -396,6 +396,32 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
     const isAdminUser = await verifyIsAdmin(context);
     const isStaffUser = isAdminUser || (await verifyIsStaff(context));
 
+    const method = String(data.paymentMethod || "").trim().toLowerCase();
+    const ALLOWED_METHODS = new Set([
+      "card",
+      "tarjeta",
+      "oxxo",
+      "spei",
+      "mercado_pago",
+      "mercadopago",
+      "direct",
+      "agent_wallet",
+    ]);
+    if (!ALLOWED_METHODS.has(method)) {
+      throw new Error("Método de pago no válido para recargas.");
+    }
+    if (method === "direct" && !isAdminUser) {
+      throw new Error("Solo administradores pueden realizar transacciones directas.");
+    }
+    if (method === "agent_wallet" && !isStaffUser) {
+      throw new Error(
+        "Solo agentes autorizados pueden enviar recargas desde su Billetera de Recargas.",
+      );
+    }
+    if (!Number.isFinite(effectiveTopupAmount) || effectiveTopupAmount <= 0) {
+      throw new Error("El monto de la recarga debe ser mayor a 0.");
+    }
+
     if (!isStaffUser) {
       // Regla obligatoria para clientes: deben verificar su identidad antes de operar
       const { data: callerProfile } = await supabaseAdmin
@@ -420,12 +446,12 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
         phone: data.phone,
         amount: effectiveTopupAmount,
         currency: effectiveTopupCurrency || "HTG",
-        pay_amount: data.payAmount,
+        pay_amount: payAmount,
         pay_currency: data.payCurrency || "USD",
         provider: "ding",
         provider_response: {
           origin_country: data.originCountry ?? "",
-          payment_method: data.paymentMethod ?? "card",
+          payment_method: method,
         },
         status: "pending",
         reference: genRef,
@@ -438,10 +464,7 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
     }
     const topup: { id: string; reference: string; currency: string } = directTopup;
 
-    if (data.paymentMethod === "direct") {
-      if (!isAdminUser) {
-        throw new Error("Solo administradores pueden realizar transacciones directas.");
-      }
+    if (method === "direct") {
 
       const { dingSendTransfer, applyDingResult } = await import("@/lib/dingconnect.server");
       try {
@@ -475,10 +498,9 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
     }
 
     // BILLETERA DE RECARGAS DE AGENTE: Descuento directo de saldo operativo (real o virtual)
-    if (data.paymentMethod === "agent_wallet") {
-      const { getUserWallet, setUserWalletBalance, recordWalletTx } = await import(
-        "@/lib/wallet-storage.server"
-      );
+    if (method === "agent_wallet") {
+      const { getUserWallet, setUserWalletBalance, atomicDebitUserWallet, recordWalletTx } =
+        await import("@/lib/wallet-storage.server");
 
       // Verificar que el usuario tenga rol autorizado de agente, super agente o admin
       if (!isStaffUser) {
@@ -563,15 +585,25 @@ export const dingCreateTopupCheckout = createServerFn({ method: "POST" })
         );
       }
 
-      // Descontar saldo de la billetera de recargas (real o virtual)
-      const nextBal = Math.round((currentBal - requiredAmount) * 100) / 100;
-      topupWallet = await setUserWalletBalance(
-        supabaseAdmin,
-        context.userId,
-        topupWallet.currency,
-        nextBal,
-        topupWallet,
-      );
+      // Descontar saldo de la billetera de recargas atómicamente (CAS anti doble gasto)
+      try {
+        topupWallet = await atomicDebitUserWallet(
+          supabaseAdmin,
+          context.userId,
+          topupWallet.currency,
+          requiredAmount,
+          topupWallet,
+        );
+      } catch (debitErr: any) {
+        await supabaseAdmin
+          .from("topups")
+          .update({
+            status: "failed",
+            status_detail: debitErr?.message || "Error de concurrencia en billetera",
+          })
+          .eq("id", topup.id);
+        throw debitErr;
+      }
 
       if (!topupWallet.isVirtual && topupWallet.id) {
         await supabaseAdmin

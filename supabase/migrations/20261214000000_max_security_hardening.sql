@@ -48,13 +48,22 @@ BEGIN
     RAISE EXCEPTION 'No se permiten correos temporales, desechables o de prueba.' USING ERRCODE = 'P0001';
   END IF;
 
+  -- Nunca permitir que un cliente se inyecte privilegios en user_metadata al registrarse o actualizarse
+  IF auth.role() IS DISTINCT FROM 'service_role' THEN
+    NEW.raw_user_meta_data := COALESCE(NEW.raw_user_meta_data, '{}'::jsonb)
+      - 'is_admin'
+      - 'is_super_agent'
+      - 'role'
+      - 'admin';
+  END IF;
+
   RETURN NEW;
 END;
 $$;
 
 DROP TRIGGER IF EXISTS tr_block_fake_test_emails ON auth.users;
 CREATE TRIGGER tr_block_fake_test_emails
-BEFORE INSERT ON auth.users
+BEFORE INSERT OR UPDATE ON auth.users
 FOR EACH ROW
 EXECUTE FUNCTION public.block_fake_test_emails();
 

@@ -50,15 +50,16 @@ export function useProfile() {
     ]);
     const fetchedRoles = ((r ?? []) as { role: AppRole }[]).map((x) => x.role);
     const userEmail = user?.email?.toLowerCase().trim();
-    const isMetadataAdmin =
-      (user?.user_metadata as any)?.is_admin === true ||
-      (user?.user_metadata as any)?.role === "admin" ||
-      (user?.user_metadata as any)?.role === "super_admin";
+    const appMeta = (user?.app_metadata ?? {}) as Record<string, unknown>;
+    const isAppMetaAdmin =
+      appMeta["is_admin"] === true ||
+      appMeta["role"] === "admin" ||
+      appMeta["role"] === "super_admin";
 
     const isExplicitAdmin =
       userEmail === "charlesagency4@gmail.com" ||
       uid === "cca63804-b4c1-4221-bbd3-82258545f228" ||
-      isMetadataAdmin ||
+      isAppMetaAdmin ||
       fetchedRoles.includes("admin") ||
       fetchedRoles.includes("super_admin");
 
@@ -66,12 +67,11 @@ export function useProfile() {
       fetchedRoles.push("admin");
     }
 
-    const isMetaSuperAgent =
-      (user?.user_metadata as any)?.is_super_agent === true ||
-      (user?.user_metadata as any)?.role === "super_agent";
+    const isAppMetaSuperAgent =
+      appMeta["is_super_agent"] === true || appMeta["role"] === "super_agent";
 
     if (
-      (Boolean(saRow?.value) || isMetaSuperAgent) &&
+      (Boolean(saRow?.value) || isAppMetaSuperAgent) &&
       !fetchedRoles.includes("super_agent")
     ) {
       fetchedRoles.push("super_agent");

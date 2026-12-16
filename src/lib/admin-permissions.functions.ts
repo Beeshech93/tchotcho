@@ -380,7 +380,7 @@ export const setUserRoleAndPermissions = createServerFn({ method: "POST" })
 
       try {
         await supabaseAdmin.auth.admin.updateUserById(input.targetUserId, {
-          user_metadata: { role: "client", is_super_agent: false },
+          app_metadata: { role: "client", is_super_agent: false },
         });
       } catch {}
     } else if (input.role === "agent" || input.role === "super_agent") {
@@ -444,7 +444,7 @@ export const setUserRoleAndPermissions = createServerFn({ method: "POST" })
 
         try {
           await supabaseAdmin.auth.admin.updateUserById(input.targetUserId, {
-            user_metadata: { role: "super_agent", is_super_agent: true },
+            app_metadata: { role: "super_agent", is_super_agent: true },
           });
         } catch {}
       } else {
@@ -456,7 +456,7 @@ export const setUserRoleAndPermissions = createServerFn({ method: "POST" })
 
         try {
           await supabaseAdmin.auth.admin.updateUserById(input.targetUserId, {
-            user_metadata: { role: "agent", is_super_agent: false },
+            app_metadata: { role: "agent", is_super_agent: false },
           });
         } catch {}
       }
@@ -479,7 +479,7 @@ export const setUserRoleAndPermissions = createServerFn({ method: "POST" })
 
       try {
         await supabaseAdmin.auth.admin.updateUserById(input.targetUserId, {
-          user_metadata: { role: "admin", is_super_agent: false },
+          app_metadata: { role: "admin", is_super_agent: false },
         });
       } catch {}
 
@@ -728,11 +728,12 @@ export const getAdminUsersList = createServerFn({ method: "GET" })
         finalRoles.unshift("admin");
       }
 
-      // Detectar si tiene rol super_agent
+      // Detectar si tiene rol super_agent (solo desde fuentes autorizadas en servidor, nunca user_metadata)
+      const appMeta = (u.app_metadata ?? {}) as Record<string, any>;
       const isSuperAgent =
         superAgentIds.has(u.id) ||
-        (u.user_metadata as any)?.is_super_agent === true ||
-        (u.user_metadata as any)?.role === "super_agent";
+        appMeta["is_super_agent"] === true ||
+        appMeta["role"] === "super_agent";
 
       if (isSuperAgent && !finalRoles.includes("super_agent")) {
         finalRoles.push("super_agent");
@@ -740,7 +741,7 @@ export const getAdminUsersList = createServerFn({ method: "GET" })
 
       const parentInfo = parentMap.get(u.id);
       if (
-        (parentInfo || (u.user_metadata as any)?.role === "agent") &&
+        (parentInfo || appMeta["role"] === "agent") &&
         !finalRoles.includes("agent") &&
         !finalRoles.includes("super_agent") &&
         !finalRoles.includes("admin")
