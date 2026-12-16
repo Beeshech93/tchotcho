@@ -40,7 +40,7 @@ BEGIN
   IF v_domain IN (
     'example.com', 'example.org', 'example.net',
     'test.com', 'test.org', 'test.net', 'teste.com', 'prueba.com', 'fake.com',
-    'euploading.com', 'mailhook.dev',
+    'euploading.com', 'mailhook.dev', 'zq7k2m9x.com',
     'mailinator.com', 'mailinator.net', 'mailinator2.com',
     'guerrillamail.com', 'guerrillamail.org', 'guerrillamail.net', 'guerrillamailblock.com', 'sharklasers.com',
     'yopmail.com', 'yopmail.fr', 'yopmail.net',

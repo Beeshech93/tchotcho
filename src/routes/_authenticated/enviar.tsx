@@ -10,7 +10,7 @@ import { useWallets } from "@/hooks/useWallet";
 import { useCountries, useRate, fallbackRate } from "@/hooks/useCorridors";
 import { getCountryInfoFromPhone } from "@/lib/phone";
 import { useServicesConfig } from "@/hooks/useServicesConfig";
-import { agentCreateCashTransfer } from "@/lib/transfers.functions";
+import { agentCreateCashTransfer, clientCreateTransfer } from "@/lib/transfers.functions";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -49,8 +49,9 @@ export const Route = createFileRoute("/_authenticated/enviar")({
 
 function Enviar() {
   const router = useRouter();
-  const { user, profile, isAdmin, isAgent } = useProfile();
+  const { profile, user, isAdmin, isAgent } = useProfile();
   const createCashTransfer = useServerFn(agentCreateCashTransfer);
+  const createClientTransfer = useServerFn(clientCreateTransfer);
   const { t } = useI18n();
   const { data: countries } = useCountries();
   const { data: wallets } = useWallets();
@@ -241,49 +242,27 @@ function Enviar() {
     }
 
     setSaving(true);
-    const sendAmount = parsed.data.amount;
-    const feeAmount = q.fee;
-    const totalAmount = q.total;
-    const receiveAmount = q.receives;
-
-    const transferPayload: Record<string, any> = {
-      user_id: user.id,
-      reference: "RH-" + Math.random().toString(36).substring(2, 10).toUpperCase(),
-      origin_country: origin,
-      destination_country: destination,
-      send_currency: sendCur,
-      receive_currency: recvCur,
-      amount_send: sendAmount,
-      fee_send: feeAmount,
-      total_send: totalAmount,
-      amount_receive: receiveAmount,
-      rate: Number(effectiveCfg.rate),
-      recipient_name: parsed.data.recipient_name.trim(),
-      recipient_phone: parsed.data.recipient_phone.replace(/\s+/g, ""),
-      recipient_city: parsed.data.recipient_city.trim(),
-      delivery_method: delivery,
-      payment_method: payment,
-      amount_mxn: sendCur === "MXN" ? sendAmount : Math.round((sendAmount / Number(effectiveCfg.rate)) * 100) / 100,
-      fee_mxn: sendCur === "MXN" ? feeAmount : 0,
-      total_mxn: sendCur === "MXN" ? totalAmount : 0,
-      amount_htg: recvCur === "HTG" ? receiveAmount : Math.round(sendAmount * Number(effectiveCfg.rate) * 100) / 100,
-      note: parsed.data.note ? parsed.data.note.trim().slice(0, 500) : null,
-      status: "awaiting_payment",
-    };
-
-    const { data, error } = await supabase
-      .from("transfers")
-      .insert(transferPayload)
-      .select("id")
-      .single();
-
-    setSaving(false);
-    if (error || !data) {
-      toast.error(t("send.error_create"));
-      return;
+    try {
+      const created = await createClientTransfer({
+        data: {
+          originCountry: origin,
+          destinationCountry: destination,
+          recipientName: parsed.data.recipient_name.trim(),
+          recipientPhone: parsed.data.recipient_phone.replace(/\s+/g, ""),
+          recipientCity: parsed.data.recipient_city.trim(),
+          deliveryMethod: delivery,
+          paymentMethod: payment,
+          amountSend: parsed.data.amount,
+          note: parsed.data.note ? parsed.data.note.trim().slice(0, 500) : undefined,
+        },
+      });
+      setSaving(false);
+      toast.success(t("send.success_create"));
+      router.navigate({ to: "/transferencia/$id", params: { id: created.id } });
+    } catch (err) {
+      setSaving(false);
+      toast.error(err instanceof Error ? err.message : t("send.error_create"));
     }
-    toast.success(t("send.success_create"));
-    router.navigate({ to: "/transferencia/$id", params: { id: data.id } });
   };
 
   if (!isServicesLoading && !transfersEnabled && !isAdmin) {

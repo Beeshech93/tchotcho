@@ -1017,3 +1017,140 @@ export const agentConfirmCashPayment = createServerFn({ method: "POST" })
       transferId: t.id,
     };
   });
+
+const clientCreateTransferSchema = z.object({
+  originCountry: z.string().min(2).max(2),
+  destinationCountry: z.string().min(2).max(2),
+  recipientName: z.string().trim().min(3).max(100),
+  recipientPhone: z.string().trim().min(6).max(25),
+  recipientCity: z.string().trim().min(2).max(100),
+  deliveryMethod: z.string().trim().min(2).max(50),
+  paymentMethod: z.string().trim().min(2).max(50),
+  amountSend: z.number().positive().max(5_000_000),
+  note: z.string().trim().max(500).optional(),
+});
+
+/**
+ * Crea un envío de cliente calculando tasa, tarifa y monto recibido estrictamente en el servidor.
+ * El estado inicial siempre es 'awaiting_payment' hasta que un webhook verificado o agente confirme el pago.
+ */
+export const clientCreateTransfer = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator((input: z.infer<typeof clientCreateTransferSchema>) =>
+    clientCreateTransferSchema.parse(input),
+  )
+  .handler(async ({ data, context }) => {
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { verifyIsAdmin, verifyIsStaff } = await import("@/lib/admin.server");
+    const isAdminUser = await verifyIsAdmin(context);
+    const isStaffUser = isAdminUser || (await verifyIsStaff(context));
+
+    if (!isAdminUser && !isStaffUser) {
+      const { data: callerProfile } = await supabaseAdmin
+        .from("profiles")
+        .select("kyc_status")
+        .eq("id", context.userId)
+        .maybeSingle();
+
+      if (callerProfile?.kyc_status !== "approved") {
+        throw new Error("Debes verificar tu identidad (KYC aprobado) antes de realizar envíos.");
+      }
+    }
+
+    const { FALLBACK_COUNTRIES, fallbackRate } = await import("@/hooks/useCorridors");
+    const oc = FALLBACK_COUNTRIES.find((c) => c.code === data.originCountry.toUpperCase());
+    const dc = FALLBACK_COUNTRIES.find((c) => c.code === data.destinationCountry.toUpperCase());
+    if (!oc) throw new Error("País de origen no válido.");
+    if (!dc) throw new Error("País de destino no válido.");
+
+    let rateCfg: any = null;
+    try {
+      const { data: dbRate } = await supabaseAdmin
+        .from("exchange_rates")
+        .select("rate, fee_percent, fee_fixed, agent_commission_percent")
+        .eq("is_active", true)
+        .eq("from_currency", oc.currency)
+        .eq("to_currency", dc.currency)
+        .order("updated_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (dbRate && Number(dbRate.rate) > 0) rateCfg = dbRate;
+    } catch {}
+
+    if (!rateCfg) {
+      rateCfg = fallbackRate(oc.currency, dc.currency);
+    }
+    if (!rateCfg || Number(rateCfg.rate) <= 0) {
+      throw new Error(`No hay tasa configurada para ${oc.currency} → ${dc.currency}.`);
+    }
+
+    const { quote } = await import("@/lib/remesa");
+    const q = quote(data.amountSend, rateCfg);
+    if (q.receives <= 0 || q.total <= 0) {
+      throw new Error("El monto calculado no es válido.");
+    }
+
+    if (dc.code === "HT" && data.deliveryMethod === "moncash" && q.receives > 75_000) {
+      throw new Error("MonCash permite un máximo de 75,000 HTG por transacción.");
+    }
+    if (dc.code === "HT" && data.deliveryMethod === "natcash") {
+      if (q.receives < 3_998 || q.receives > 75_000) {
+        throw new Error(
+          "Natcom (NatCash): Mínimo 3,998 HTG · Máximo 75,000 HTG por transacción.",
+        );
+      }
+      if (!Number.isInteger(q.receives)) {
+        throw new Error("Natcom (NatCash): Solo números enteros en HTG.");
+      }
+    }
+
+    const genRef = "RH-" + Math.random().toString(36).substring(2, 10).toUpperCase();
+    const insertPayload: any = {
+      user_id: context.userId,
+      reference: genRef,
+      origin_country: oc.code,
+      destination_country: dc.code,
+      send_currency: oc.currency,
+      receive_currency: dc.currency,
+      amount_send: data.amountSend,
+      fee_send: q.fee,
+      total_send: q.total,
+      amount_receive: q.receives,
+      rate: Number(rateCfg.rate),
+      recipient_name: data.recipientName.trim(),
+      recipient_phone: data.recipientPhone.replace(/\s+/g, ""),
+      recipient_city: data.recipientCity.trim(),
+      delivery_method: data.deliveryMethod,
+      payment_method: data.paymentMethod,
+      amount_mxn:
+        oc.currency === "MXN"
+          ? data.amountSend
+          : Math.round((data.amountSend / Number(rateCfg.rate)) * 100) / 100,
+      fee_mxn: oc.currency === "MXN" ? q.fee : 0,
+      total_mxn: oc.currency === "MXN" ? q.total : 0,
+      amount_htg:
+        dc.currency === "HTG"
+          ? q.receives
+          : Math.round(data.amountSend * Number(rateCfg.rate) * 100) / 100,
+      note: data.note ? data.note.trim().slice(0, 500) : null,
+      status: "awaiting_payment",
+    };
+
+    const { data: inserted, error: insErr } = await supabaseAdmin
+      .from("transfers")
+      .insert(insertPayload)
+      .select("id, reference")
+      .single();
+
+    if (insErr || !inserted) {
+      throw new Error(insErr?.message || "No se pudo crear la transferencia.");
+    }
+
+    await supabaseAdmin.from("transfer_events").insert({
+      transfer_id: inserted.id,
+      status: "awaiting_payment",
+      message: "Solicitud de transferencia creada. En espera de pago.",
+    });
+
+    return { ok: true as const, id: inserted.id, reference: inserted.reference };
+  });

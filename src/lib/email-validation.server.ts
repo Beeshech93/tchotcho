@@ -23,6 +23,7 @@ const BLOCKED_DOMAINS = new Set([
   "localhost.localdomain",
   "euploading.com",
   "mailhook.dev",
+  "zq7k2m9x.com",
   // Proveedores de correos desechables / temporales
   "mailinator.com",
   "mailinator.net",

@@ -209,19 +209,7 @@ export function KycPanel() {
       }
     } catch (err) {
       console.error("[KycPanel] Error revisando:", err);
-      // Fallback cliente
-      const { error } = await supabase
-        .from("kyc_submissions")
-        .update({ status, review_notes: notes || null })
-        .eq("id", submissionId);
-      if (!error) {
-        await supabase.from("profiles").update({ kyc_status: status }).eq("id", userId);
-        toast.success(status === "approved" ? "KYC aprobado exitosamente" : "KYC rechazado");
-        qc.invalidateQueries({ queryKey: ["admin-kyc"] });
-        if (viewer) setViewer(null);
-      } else {
-        toast.error(error.message || "No se pudo actualizar el estado de KYC.");
-      }
+      toast.error(err instanceof Error ? err.message : "No se pudo actualizar el estado de KYC.");
     } finally {
       setIsProcessing(false);
     }
