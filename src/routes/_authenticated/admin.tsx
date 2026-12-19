@@ -215,6 +215,7 @@ function useTransfers() {
 
 function Resumen() {
   const { t } = useI18n();
+  const { isSuperAdmin } = useAdminPermissions();
   const { data: transfers } = useTransfers();
   const { data: profiles } = useQuery({
     queryKey: ["admin-profiles"],
@@ -224,6 +225,7 @@ function Resumen() {
   const { data: wallets } = useQuery({
     queryKey: ["admin-wallets-summary"],
     queryFn: async () => (await supabase.from("wallets").select("currency, balance")).data ?? [],
+    enabled: isSuperAdmin,
   });
 
   const rows = transfers ?? [];
@@ -245,6 +247,7 @@ function Resumen() {
     queryKey: ["bazik_status"],
     queryFn: () => getBazikStatus(),
     staleTime: 15_000,
+    enabled: isSuperAdmin,
   });
 
   const totalHtgBalance =
@@ -258,8 +261,16 @@ function Resumen() {
 
   return (
     <div className="space-y-4">
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-        <Stat label={t("admin.summary.operating_balance")} value={`${totalHtgBalance.toLocaleString()} HTG`} isGreen />
+      <div
+        className={`grid gap-3 sm:grid-cols-2 ${isSuperAdmin ? "lg:grid-cols-5" : "lg:grid-cols-4"}`}
+      >
+        {isSuperAdmin && (
+          <Stat
+            label={t("admin.summary.operating_balance")}
+            value={`${totalHtgBalance.toLocaleString()} HTG`}
+            isGreen
+          />
+        )}
         <Stat label={t("admin.summary.total_volume")} value={volume} isGreen />
         <Stat label={t("admin.summary.fee_revenue")} value={fees} isGreen />
         <Stat label={t("admin.summary.delivered")} value={`${completed} / ${rows.length}`} />

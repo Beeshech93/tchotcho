@@ -30,6 +30,7 @@ import {
   bazikTestAuth,
   bazikSyncBalance,
 } from "@/lib/bazik.functions";
+import { useAdminPermissions } from "@/hooks/useAdminPermissions";
 
 const CRED_KEYS = [
   "BAZIK_BASE_URL",
@@ -49,6 +50,7 @@ const EMPTY: Record<CredKey, string> = {
 };
 
 export function BazikPanel() {
+  const { isSuperAdmin } = useAdminPermissions();
   const status = useServerFn(bazikStatus);
   const testAuth = useServerFn(bazikTestAuth);
   const saveCreds = useServerFn(bazikSaveCredentials);
@@ -126,11 +128,14 @@ export function BazikPanel() {
     syncMut.mutate(parsed);
   };
 
-  const currentBazikBalance = info?.balance ?? null;
+  const currentBazikBalance =
+    isSuperAdmin && info?.canViewBalance !== false ? (info?.balance ?? null) : null;
   const adminWalletBalance =
-    info?.adminWalletBalance && info.adminWalletBalance > 0
-      ? info.adminWalletBalance
-      : info?.balance ?? 0;
+    isSuperAdmin && info?.canViewBalance !== false
+      ? info?.adminWalletBalance && info.adminWalletBalance > 0
+        ? info.adminWalletBalance
+        : info?.balance ?? 0
+      : 0;
 
   return (
     <div className="space-y-4">
@@ -196,47 +201,53 @@ export function BazikPanel() {
                   Conexión en vivo con Bazik activa y autenticada correctamente.
                 </p>
               </div>
-              <div className="flex items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => syncMut.mutate(undefined)}
-                  disabled={syncMut.isPending}
-                  className="h-7 text-[11px] font-bold border-emerald-400 text-emerald-900 hover:bg-emerald-100 gap-1.5"
-                >
-                  <RefreshCw className={`size-3 ${syncMut.isPending ? "animate-spin" : ""}`} />
-                  {syncMut.isPending ? "Sincronizando..." : "Sincronizar Saldo Bazik"}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setShowManualInput(!showManualInput)}
-                  className="h-7 text-[11px] text-emerald-800 hover:bg-emerald-100"
-                >
-                  {showManualInput ? "Ocultar" : "Ajuste manual"}
-                </Button>
-              </div>
+              {isSuperAdmin && (
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => syncMut.mutate(undefined)}
+                    disabled={syncMut.isPending}
+                    className="h-7 text-[11px] font-bold border-emerald-400 text-emerald-900 hover:bg-emerald-100 gap-1.5"
+                  >
+                    <RefreshCw className={`size-3 ${syncMut.isPending ? "animate-spin" : ""}`} />
+                    {syncMut.isPending ? "Sincronizando..." : "Sincronizar Saldo Bazik"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setShowManualInput(!showManualInput)}
+                    className="h-7 text-[11px] text-emerald-800 hover:bg-emerald-100"
+                  >
+                    {showManualInput ? "Ocultar" : "Ajuste manual"}
+                  </Button>
+                </div>
+              )}
             </div>
           )}
 
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {/* Balance en Bazik */}
-            <div className="rounded-xl border border-emerald-200 bg-white p-4 shadow-2xs">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                SALDO REPORTADO EN BAZIK
-              </span>
-              <p className="mt-1 text-2xl font-black text-emerald-700">
-                {currentBazikBalance !== null
-                  ? `${currentBazikBalance.toLocaleString("en-US", { minimumFractionDigits: 2 })} HTG`
-                  : info?.configured
-                    ? "Consultando..."
-                    : "Sin configurar"}
-              </p>
-              <p className="mt-1 text-[11px] text-slate-500 flex items-center gap-1">
-                <Clock className="size-3" />
-                Fondos disponibles en Bazik.io para envíos
-              </p>
-            </div>
+          <div
+            className={`grid gap-4 sm:grid-cols-2 ${isSuperAdmin ? "lg:grid-cols-3" : "lg:grid-cols-1"}`}
+          >
+            {/* Balance en Bazik (solo Super Admin) */}
+            {isSuperAdmin && (
+              <div className="rounded-xl border border-emerald-200 bg-white p-4 shadow-2xs">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  SALDO REPORTADO EN BAZIK
+                </span>
+                <p className="mt-1 text-2xl font-black text-emerald-700">
+                  {currentBazikBalance !== null
+                    ? `${currentBazikBalance.toLocaleString("en-US", { minimumFractionDigits: 2 })} HTG`
+                    : info?.configured
+                      ? "Consultando..."
+                      : "Sin configurar"}
+                </p>
+                <p className="mt-1 text-[11px] text-slate-500 flex items-center gap-1">
+                  <Clock className="size-3" />
+                  Fondos disponibles en Bazik.io para envíos
+                </p>
+              </div>
+            )}
 
             {/* Estado de la conexión */}
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
@@ -252,23 +263,25 @@ export function BazikPanel() {
               </p>
             </div>
 
-            {/* Billetera Admin HTG */}
-            <div className="rounded-xl border border-emerald-200 bg-white p-4 shadow-2xs">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                BILLETERA ADMIN (HTG)
-              </span>
-              <p className="mt-1 text-2xl font-black text-slate-900">
-                {`${adminWalletBalance.toLocaleString("en-US", { minimumFractionDigits: 2 })} HTG`}
-              </p>
-              <p className="mt-1 text-[11px] text-slate-500 flex items-center gap-1">
-                <Wallet className="size-3" />
-                Sincronizado con el saldo API de Bazik
-              </p>
-            </div>
+            {/* Billetera Admin HTG (solo Super Admin) */}
+            {isSuperAdmin && (
+              <div className="rounded-xl border border-emerald-200 bg-white p-4 shadow-2xs">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  BILLETERA ADMIN (HTG)
+                </span>
+                <p className="mt-1 text-2xl font-black text-slate-900">
+                  {`${adminWalletBalance.toLocaleString("en-US", { minimumFractionDigits: 2 })} HTG`}
+                </p>
+                <p className="mt-1 text-[11px] text-slate-500 flex items-center gap-1">
+                  <Wallet className="size-3" />
+                  Sincronizado con el saldo API de Bazik
+                </p>
+              </div>
+            )}
           </div>
 
-          {/* Formulario de Sincronización Manual de Saldo */}
-          {showManualInput && (
+          {/* Formulario de Sincronización Manual de Saldo (solo Super Admin) */}
+          {isSuperAdmin && showManualInput && (
             <div className="rounded-xl border border-emerald-300 bg-emerald-50/50 p-3.5 space-y-2">
               <p className="text-xs font-bold text-emerald-950">
                 Registrar saldo operativo de Bazik manualmente:

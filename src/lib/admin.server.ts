@@ -30,6 +30,14 @@ async function getUserRoleSet(context: Ctx): Promise<Set<string>> {
   return roleSet;
 }
 
+export async function verifyIsSuperAdmin(context: Ctx): Promise<boolean> {
+  if (!context?.userId) return false;
+  const email = String(context.claims?.email ?? "")
+    .toLowerCase()
+    .trim();
+  return email === MASTER_ADMIN_EMAIL || context.userId === MASTER_ADMIN_ID;
+}
+
 export async function verifyIsAdmin(context: Ctx): Promise<boolean> {
   if (!context?.userId) return false;
   const email = String(context.claims?.email ?? "")

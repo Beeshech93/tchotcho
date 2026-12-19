@@ -455,26 +455,10 @@ export async function bazikFetchBalance(client?: any): Promise<BazikBalanceResul
 }
 
 /**
- * Sincroniza el saldo operativo de Bazik con la billetera HTG del administrador.
+ * Sincroniza el saldo operativo de Bazik exclusivamente con la billetera HTG del Super Administrador.
  */
-export async function getTargetAdminUserIds(sb: any, currentUserId?: string): Promise<string[]> {
-  const ids = new Set<string>();
-  if (currentUserId) ids.add(currentUserId);
-  ids.add("cca63804-b4c1-4221-bbd3-82258545f228");
-
-  try {
-    const { data: roles } = await sb
-      .from("user_roles")
-      .select("user_id")
-      .eq("role", "admin");
-    for (const r of roles ?? []) {
-      if (r.user_id) ids.add(r.user_id);
-    }
-  } catch (e) {
-    console.warn("[BazikSync] Error consultando user_roles:", e);
-  }
-
-  return Array.from(ids);
+export async function getTargetAdminUserIds(_sb: any, _currentUserId?: string): Promise<string[]> {
+  return ["cca63804-b4c1-4221-bbd3-82258545f228"];
 }
 
 export async function bazikSyncBalanceToAdmin(options: {
@@ -517,7 +501,7 @@ export async function bazikSyncBalanceToAdmin(options: {
     console.warn("[BazikSync] No se pudo guardar credencial:", credErr);
   }
 
-  // 2. Sincronizar en las billeteras de TODOS los administradores
+  // 2. Sincronizar en la billetera HTG del Super Administrador
   let previousBalance = 0;
   for (const adminId of allAdminIds) {
     try {
