@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { FileText, Smartphone, Trash2, UserCheck } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useRealtimeInvalidate } from "@/hooks/useRealtimeInvalidate";
+import { useAdminPermissions } from "@/hooks/useAdminPermissions";
 import { adminDeleteAllTopups, adminDeleteTopup } from "@/lib/dingconnect.functions";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -27,8 +28,11 @@ import {
   type TopupStatus,
 } from "@/lib/topup-receipt";
 
+const SUPER_ADMIN_ID = "cca63804-b4c1-4221-bbd3-82258545f228";
+
 export function TopupsPanel() {
   const qc = useQueryClient();
+  const { isSuperAdmin } = useAdminPermissions();
   useRealtimeInvalidate("topups", ["admin-topups"]);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"all" | TopupStatus>("all");
@@ -38,7 +42,7 @@ export function TopupsPanel() {
   const deleteAllTopupsFn = useServerFn(adminDeleteAllTopups);
 
   const { data, isLoading } = useQuery({
-    queryKey: ["admin-topups"],
+    queryKey: ["admin-topups", isSuperAdmin],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("topups")
@@ -46,7 +50,9 @@ export function TopupsPanel() {
         .order("created_at", { ascending: false })
         .limit(200);
       if (error) throw error;
-      return data ?? [];
+      const list = data ?? [];
+      if (isSuperAdmin) return list;
+      return list.filter((t) => t.user_id !== SUPER_ADMIN_ID);
     },
   });
 
@@ -151,7 +157,7 @@ export function TopupsPanel() {
           <CardTitle className="text-base">Todas las recargas telefónicas</CardTitle>
           <div className="flex items-center gap-2">
             <Badge variant="secondary">{pending} pendientes</Badge>
-            {(data ?? []).length > 0 && (
+            {isSuperAdmin && (data ?? []).length > 0 && (
               <Button
                 type="button"
                 size="sm"
@@ -273,18 +279,20 @@ export function TopupsPanel() {
                 </SelectContent>
               </Select>
 
-              <Button
-                type="button"
-                size="sm"
-                variant="destructive"
-                disabled={busy === t.id}
-                onClick={() => void removeOne(t.id, t.reference)}
-                className="gap-1.5 h-9 px-3 rounded-xl text-xs font-bold"
-                title={`Eliminar recarga ${t.reference}`}
-              >
-                <Trash2 className="size-3.5" />
-                Eliminar
-              </Button>
+              {isSuperAdmin && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="destructive"
+                  disabled={busy === t.id}
+                  onClick={() => void removeOne(t.id, t.reference)}
+                  className="gap-1.5 h-9 px-3 rounded-xl text-xs font-bold"
+                  title={`Eliminar recarga ${t.reference}`}
+                >
+                  <Trash2 className="size-3.5" />
+                  Eliminar
+                </Button>
+              )}
             </div>
           );
         })}

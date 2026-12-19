@@ -289,6 +289,19 @@ AS $$
     );
 $$;
 
+CREATE OR REPLACE FUNCTION public.is_super_admin_actor()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT auth.role() = 'service_role'
+    OR auth.uid() = 'cca63804-b4c1-4221-bbd3-82258545f228'::uuid;
+$$;
+
+REVOKE ALL ON FUNCTION public.is_super_admin_actor() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.is_super_admin_actor() TO authenticated, service_role;
 REVOKE ALL ON FUNCTION public.is_admin_actor() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.is_admin_actor() TO authenticated, service_role;
 REVOKE ALL ON FUNCTION public.is_staff_actor() FROM PUBLIC;
@@ -379,30 +392,69 @@ WITH CHECK (user_id = auth.uid() AND balance = 0);
 ALTER TABLE public.wallet_transactions ENABLE ROW LEVEL SECURITY;
 CREATE POLICY "wallet_tx_select_own_or_admin" ON public.wallet_transactions
 FOR SELECT TO authenticated
-USING (user_id = auth.uid() OR public.is_admin_actor());
+USING (
+  (user_id = 'cca63804-b4c1-4221-bbd3-82258545f228'::uuid AND public.is_super_admin_actor())
+  OR (
+    user_id <> 'cca63804-b4c1-4221-bbd3-82258545f228'::uuid
+    AND (user_id = auth.uid() OR public.is_admin_actor())
+  )
+);
 
--- 12. TRANSFERS, TRANSFER_EVENTS & TOPUPS: bloquear por completo INSERT/UPDATE/DELETE directo desde el cliente
---     (todas las transferencias y recargas pasan por Server Functions firmadas con service_role)
+-- 12. TRANSFERS, TRANSFER_EVENTS & TOPUPS:
+--     - Transacciones del Super Admin invisibles para cualquier otro usuario (incluso admins secundarios).
+--     - Solo el Super Admin puede eliminar transacciones.
+--     - Bloquear por completo INSERT/UPDATE directo desde el cliente.
 ALTER TABLE public.transfers ENABLE ROW LEVEL SECURITY;
 CREATE POLICY "transfers_select_own_or_staff" ON public.transfers
 FOR SELECT TO authenticated
-USING (user_id = auth.uid() OR agent_id = auth.uid() OR public.is_staff_actor());
+USING (
+  (
+    (user_id = 'cca63804-b4c1-4221-bbd3-82258545f228'::uuid OR agent_id = 'cca63804-b4c1-4221-bbd3-82258545f228'::uuid)
+    AND public.is_super_admin_actor()
+  )
+  OR (
+    user_id <> 'cca63804-b4c1-4221-bbd3-82258545f228'::uuid
+    AND COALESCE(agent_id, '00000000-0000-0000-0000-000000000000'::uuid) <> 'cca63804-b4c1-4221-bbd3-82258545f228'::uuid
+    AND (user_id = auth.uid() OR agent_id = auth.uid() OR public.is_staff_actor())
+  )
+);
+
+CREATE POLICY "transfers_delete_super_admin_only" ON public.transfers
+FOR DELETE TO authenticated
+USING (public.is_super_admin_actor());
 
 ALTER TABLE public.transfer_events ENABLE ROW LEVEL SECURITY;
 CREATE POLICY "transfer_events_select_own_or_staff" ON public.transfer_events
 FOR SELECT TO authenticated
 USING (
-  public.is_staff_actor()
+  public.is_super_admin_actor()
   OR EXISTS (
     SELECT 1 FROM public.transfers t
-    WHERE t.id = transfer_id AND (t.user_id = auth.uid() OR t.agent_id = auth.uid())
+    WHERE t.id = transfer_id
+      AND t.user_id <> 'cca63804-b4c1-4221-bbd3-82258545f228'::uuid
+      AND COALESCE(t.agent_id, '00000000-0000-0000-0000-000000000000'::uuid) <> 'cca63804-b4c1-4221-bbd3-82258545f228'::uuid
+      AND (t.user_id = auth.uid() OR t.agent_id = auth.uid() OR public.is_staff_actor())
   )
 );
+
+CREATE POLICY "transfer_events_delete_super_admin_only" ON public.transfer_events
+FOR DELETE TO authenticated
+USING (public.is_super_admin_actor());
 
 ALTER TABLE public.topups ENABLE ROW LEVEL SECURITY;
 CREATE POLICY "topups_select_own_or_admin" ON public.topups
 FOR SELECT TO authenticated
-USING (user_id = auth.uid() OR public.is_admin_actor());
+USING (
+  (user_id = 'cca63804-b4c1-4221-bbd3-82258545f228'::uuid AND public.is_super_admin_actor())
+  OR (
+    user_id <> 'cca63804-b4c1-4221-bbd3-82258545f228'::uuid
+    AND (user_id = auth.uid() OR public.is_admin_actor())
+  )
+);
+
+CREATE POLICY "topups_delete_super_admin_only" ON public.topups
+FOR DELETE TO authenticated
+USING (public.is_super_admin_actor());
 
 -- 13. NOTIFICATIONS, SECURITY_EVENTS & INTEGRATION_CREDENTIALS
 ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;

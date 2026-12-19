@@ -410,7 +410,13 @@ function Agente() {
       }
 
       const { data } = await query.limit(100);
-      return (data as Row[]) ?? [];
+      const rows = (data as Row[]) ?? [];
+      if (user?.id === "cca63804-b4c1-4221-bbd3-82258545f228") return rows;
+      return rows.filter(
+        (t) =>
+          t.user_id !== "cca63804-b4c1-4221-bbd3-82258545f228" &&
+          (t as any).agent_id !== "cca63804-b4c1-4221-bbd3-82258545f228",
+      );
     },
     enabled: Boolean(user?.id),
   });

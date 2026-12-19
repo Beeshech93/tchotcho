@@ -2,7 +2,18 @@ import { createFileRoute, Link, redirect } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { useState, useMemo } from "react";
-import { ArrowLeft, Coins, FileText, History, RefreshCw, Shield, Sparkles, UserCheck, Users } from "lucide-react";
+import {
+  ArrowLeft,
+  Coins,
+  FileText,
+  History,
+  RefreshCw,
+  Shield,
+  Sparkles,
+  Trash2,
+  UserCheck,
+  Users,
+} from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { supabase } from "@/integrations/supabase/client";
@@ -54,7 +65,11 @@ import { KycPanel } from "@/components/admin/KycPanel";
 import { TopupsPanel } from "@/components/admin/TopupsPanel";
 import { formatPerformer, openTransferReceipt } from "@/lib/topup-receipt";
 import { MigrationAnalysisPanel } from "@/components/admin/MigrationAnalysisPanel";
-import { adminCancelTransfer, adminSetTransferStatus } from "@/lib/transfers.functions";
+import {
+  adminCancelTransfer,
+  adminSetTransferStatus,
+  superAdminDeleteTransfer,
+} from "@/lib/transfers.functions";
 import { adminSaveExchangeRate } from "@/lib/exchange-rates.functions";
 import {
   money,
@@ -199,16 +214,23 @@ function Admin() {
   );
 }
 
+const SUPER_ADMIN_ID = "cca63804-b4c1-4221-bbd3-82258545f228";
+
 function useTransfers() {
+  const { isSuperAdmin } = useAdminPermissions();
   useRealtimeInvalidate("transfers", ["admin-transfers"]);
   return useQuery({
-    queryKey: ["admin-transfers"],
+    queryKey: ["admin-transfers", isSuperAdmin],
     queryFn: async () => {
       const { data } = await supabase
         .from("transfers")
         .select("*")
         .order("created_at", { ascending: false });
-      return data ?? [];
+      const rows = data ?? [];
+      if (isSuperAdmin) return rows;
+      return rows.filter(
+        (t) => t.user_id !== SUPER_ADMIN_ID && (t as any).agent_id !== SUPER_ADMIN_ID,
+      );
     },
   });
 }
@@ -316,9 +338,11 @@ const ALL_TRANSFER_STATUSES: TransferStatus[] = [
 
 function TxPanel() {
   const qc = useQueryClient();
+  const { isSuperAdmin } = useAdminPermissions();
   const { data, isLoading } = useTransfers();
   const setStatus = useServerFn(adminSetTransferStatus);
   const cancelTransfer = useServerFn(adminCancelTransfer);
+  const deleteTransfer = useServerFn(superAdminDeleteTransfer);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"all" | TransferStatus>("all");
   const [busy, setBusy] = useState<string | null>(null);
@@ -359,6 +383,22 @@ function TxPanel() {
       qc.invalidateQueries({ queryKey: ["admin-transfers"] });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "No se pudo actualizar");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const removeTransfer = async (id: string, reference: string) => {
+    if (!window.confirm(`¿Eliminar permanentemente la transacción ${reference}? Esta acción no se puede deshacer.`)) {
+      return;
+    }
+    setBusy(id);
+    try {
+      await deleteTransfer({ data: { transferId: id } });
+      toast.success(`Transacción ${reference} eliminada`);
+      qc.invalidateQueries({ queryKey: ["admin-transfers"] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "No se pudo eliminar la transacción");
     } finally {
       setBusy(null);
     }
@@ -462,6 +502,20 @@ function TxPanel() {
                   ))}
                 </SelectContent>
               </Select>
+              {isSuperAdmin && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="destructive"
+                  disabled={busy === t.id}
+                  onClick={() => void removeTransfer(t.id, t.reference)}
+                  className="gap-1.5 h-9 px-3 rounded-xl text-xs font-bold"
+                  title={`Eliminar transacción ${t.reference}`}
+                >
+                  <Trash2 className="size-3.5" />
+                  Eliminar
+                </Button>
+              )}
             </div>
           );
         })}

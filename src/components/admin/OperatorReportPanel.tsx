@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Smartphone } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useRealtimeInvalidate } from "@/hooks/useRealtimeInvalidate";
+import { useAdminPermissions } from "@/hooks/useAdminPermissions";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -16,6 +17,7 @@ import { money, shortDate } from "@/lib/remesa";
 
 type TopupRow = {
   id: string;
+  user_id?: string | null;
   operator: string | null;
   sku_code: string;
   phone: string;
@@ -34,17 +36,22 @@ const STATUS_TONE: Record<string, string> = {
   refunded: "bg-slate-100 text-slate-800 border border-slate-300 font-semibold",
 };
 
+const SUPER_ADMIN_ID = "cca63804-b4c1-4221-bbd3-82258545f228";
+
 export function OperatorReportPanel() {
+  const { isSuperAdmin } = useAdminPermissions();
   useRealtimeInvalidate("topups", ["admin-topups-by-operator"]);
   const { data } = useQuery({
-    queryKey: ["admin-topups-by-operator"],
+    queryKey: ["admin-topups-by-operator", isSuperAdmin],
     queryFn: async () => {
       const { data } = await supabase
         .from("topups")
-        .select("id, operator, sku_code, phone, amount, currency, status, reference, created_at")
+        .select("id, user_id, operator, sku_code, phone, amount, currency, status, reference, created_at")
         .order("created_at", { ascending: false })
         .limit(500);
-      return (data ?? []) as TopupRow[];
+      const list = (data ?? []) as TopupRow[];
+      if (isSuperAdmin) return list;
+      return list.filter((t) => t.user_id !== SUPER_ADMIN_ID);
     },
   });
 

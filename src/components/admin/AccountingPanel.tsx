@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 
 import { supabase } from "@/integrations/supabase/client";
+import { useAdminPermissions } from "@/hooks/useAdminPermissions";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -179,7 +180,10 @@ type DetailModalState = {
   currencyBadge?: string;
 };
 
+const SUPER_ADMIN_ID = "cca63804-b4c1-4221-bbd3-82258545f228";
+
 export function AccountingPanel() {
+  const { isSuperAdmin } = useAdminPermissions();
   const [period, setPeriod] = useState("90");
   const [currency, setCurrency] = useState("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -192,7 +196,7 @@ export function AccountingPanel() {
   });
 
   const { data: rows = [], isLoading } = useQuery({
-    queryKey: ["accounting", period],
+    queryKey: ["accounting", period, isSuperAdmin],
     queryFn: async () => {
       let q = supabase
         .from("transfers")
@@ -207,7 +211,11 @@ export function AccountingPanel() {
       }
       const { data, error } = await q;
       if (error) throw error;
-      return (data ?? []) as TransferRow[];
+      const list = (data ?? []) as TransferRow[];
+      if (isSuperAdmin) return list;
+      return list.filter(
+        (r) => r.user_id !== SUPER_ADMIN_ID && r.agent_id !== SUPER_ADMIN_ID,
+      );
     },
   });
 

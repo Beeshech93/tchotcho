@@ -800,7 +800,7 @@ export const dingSaveCredentials = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
-/** Eliminar una transacción de recarga específica (solo administradores). */
+/** Eliminar una transacción de recarga específica (solo Super Admin). */
 export const adminDeleteTopup = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input: { topupId: string }) => {
@@ -810,9 +810,11 @@ export const adminDeleteTopup = createServerFn({ method: "POST" })
     return { topupId: input.topupId.trim() };
   })
   .handler(async ({ data, context }) => {
-    const { verifyIsAdmin } = await import("@/lib/admin.server");
-    const isAdmin = await verifyIsAdmin(context);
-    if (!isAdmin) throw new Error("No autorizado");
+    const { verifyIsSuperAdmin } = await import("@/lib/admin.server");
+    const isSuperAdmin = await verifyIsSuperAdmin(context);
+    if (!isSuperAdmin) {
+      throw new Error("Solo el Super Administrador puede eliminar recargas.");
+    }
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { error } = await supabaseAdmin.from("topups").delete().eq("id", data.topupId);
@@ -820,13 +822,15 @@ export const adminDeleteTopup = createServerFn({ method: "POST" })
     return { ok: true as const };
   });
 
-/** Eliminar todas las transacciones de recargas (solo administradores). */
+/** Eliminar todas las transacciones de recargas (solo Super Admin). */
 export const adminDeleteAllTopups = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
-    const { verifyIsAdmin } = await import("@/lib/admin.server");
-    const isAdmin = await verifyIsAdmin(context);
-    if (!isAdmin) throw new Error("No autorizado");
+    const { verifyIsSuperAdmin } = await import("@/lib/admin.server");
+    const isSuperAdmin = await verifyIsSuperAdmin(context);
+    if (!isSuperAdmin) {
+      throw new Error("Solo el Super Administrador puede eliminar recargas.");
+    }
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { error } = await supabaseAdmin

@@ -42,8 +42,9 @@ export const adminSetTransferStatus = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input: z.infer<typeof adminSetStatusSchema>) => adminSetStatusSchema.parse(input))
   .handler(async ({ data, context }) => {
-    const { verifyIsAdmin } = await import("@/lib/admin.server");
+    const { verifyIsAdmin, verifyIsSuperAdmin } = await import("@/lib/admin.server");
     const isAdminData = await verifyIsAdmin(context);
+    const isSuperAdmin = await verifyIsSuperAdmin(context);
     if (!isAdminData) throw new Error("Solo administradores pueden cambiar manualmente el estado de las transferencias.");
 
     const { data: t, error } = await context.supabase
@@ -53,6 +54,13 @@ export const adminSetTransferStatus = createServerFn({ method: "POST" })
       .maybeSingle();
 
     if (error || !t) throw new Error("Envío no encontrado");
+    if (
+      !isSuperAdmin &&
+      (t.user_id === "cca63804-b4c1-4221-bbd3-82258545f228" ||
+        t.agent_id === "cca63804-b4c1-4221-bbd3-82258545f228")
+    ) {
+      throw new Error("No autorizado");
+    }
     if (!isAdminData && t.agent_id !== context.userId && t.user_id !== context.userId) {
       throw new Error("Solo puedes modificar envíos gestionados por tu agencia");
     }
@@ -92,17 +100,25 @@ export const adminCancelTransfer = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .validator((input: z.infer<typeof adminCancelSchema>) => adminCancelSchema.parse(input))
   .handler(async ({ data, context }) => {
-    const { verifyIsAdmin } = await import("@/lib/admin.server");
+    const { verifyIsAdmin, verifyIsSuperAdmin } = await import("@/lib/admin.server");
     const isAdminData = await verifyIsAdmin(context);
+    const isSuperAdmin = await verifyIsSuperAdmin(context);
     if (!isAdminData) throw new Error("No autorizado");
 
     const { data: t, error } = await context.supabase
       .from("transfers")
-      .select("id, user_id, status, reference")
+      .select("id, user_id, agent_id, status, reference")
       .eq("id", data.transferId)
       .maybeSingle();
 
     if (error || !t) throw new Error("Envío no encontrado");
+    if (
+      !isSuperAdmin &&
+      (t.user_id === "cca63804-b4c1-4221-bbd3-82258545f228" ||
+        t.agent_id === "cca63804-b4c1-4221-bbd3-82258545f228")
+    ) {
+      throw new Error("No autorizado");
+    }
     if (t.status === "completed") throw new Error("No se puede cancelar un envío ya entregado");
     if (t.status === "cancelled") {
       return { ok: true, message: "Ya estaba cancelado", status: "cancelled" };
@@ -132,6 +148,30 @@ export const adminCancelTransfer = createServerFn({ method: "POST" })
     });
 
     return { ok: true, message: "Envío cancelado", status: "cancelled" };
+  });
+
+const deleteTransferSchema = z.object({
+  transferId: z.string().uuid("ID de transferencia inválido"),
+});
+
+/** Elimina permanentemente cualquier transferencia y sus eventos (solo Super Admin). */
+export const superAdminDeleteTransfer = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .validator((input: z.infer<typeof deleteTransferSchema>) => deleteTransferSchema.parse(input))
+  .handler(async ({ data, context }) => {
+    const { verifyIsSuperAdmin } = await import("@/lib/admin.server");
+    if (!(await verifyIsSuperAdmin(context))) {
+      throw new Error("Solo el Super Administrador puede eliminar transacciones.");
+    }
+
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    await supabaseAdmin.from("transfer_events").delete().eq("transfer_id", data.transferId);
+    const { error } = await supabaseAdmin.from("transfers").delete().eq("id", data.transferId);
+    if (error) {
+      throw new Error(error.message || "No se pudo eliminar la transferencia.");
+    }
+
+    return { ok: true as const };
   });
 
 /** Finaliza el envío pagando automáticamente al MonCash/NatCash del destinatario vía Bazik. */
