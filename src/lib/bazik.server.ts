@@ -893,7 +893,7 @@ function toBazikResult(response: BazikRawResponse, path: string): BazikResult {
 
   // Si el cuerpo JSON indica fallo explícito o error de la API
   if (rawSuccess === false || rawError) {
-    const errorMsg =
+    const rawMsg =
       typeof rawError === "string"
         ? rawError
         : typeof (rawError as any)?.["message"] === "string"
@@ -901,10 +901,17 @@ function toBazikResult(response: BazikRawResponse, path: string): BazikResult {
           : raw?.["message"]
             ? String(raw["message"])
             : "Operación no efectiva en Bazik.";
-    console.warn(`Bazik ${path} transacción no efectiva en payload:`, errorMsg);
+    const normalizedErr = rawMsg.toLowerCase().trim();
+    const errorMsg =
+      normalizedErr === "service_unavailable" || normalizedErr.includes("service_unavailable")
+        ? "El servicio de Bazik / MonCash-NatCash no está disponible temporalmente (service_unavailable). No se realizó ningún cargo; inténtalo en unos minutos o verifica con soporte de Bazik."
+        : normalizedErr === "transfer_failed" || normalizedErr.includes("transfer_failed")
+          ? "La transferencia fue rechazada por el proveedor (transfer_failed). Verifica que el número receptor sea válido y esté activo."
+          : rawMsg;
+    console.warn(`Bazik ${path} transacción no efectiva en payload:`, rawMsg);
     return {
       ok: false,
-      error: `Bazik rechazó la operación: ${errorMsg}`,
+      error: errorMsg,
       status: "cancelled",
       raw: response.parsed,
     };
